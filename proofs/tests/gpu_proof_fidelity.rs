@@ -1,39 +1,44 @@
-//! GPU-vs-CPU proof fidelity: the GPU prover must emit the CPU prover's exact bytes.
+//! GPU-vs-CPU proof fidelity: the GPU prover must emit the CPU prover's exact
+//! bytes.
 //!
-//! Verification alone cannot catch a GPU path that changes the proof without breaking
-//! it, e.g. a reordered rng draw or transcript write in the batched lookup / trash /
-//! permutation / advice commits. Proof bytes are a deterministic function of the
-//! params, the circuit, the instances and the prover rng, so with a seeded rng a CPU
-//! run and a GPU run must produce identical bytes.
+//! Verification alone cannot catch a GPU path that changes the proof without
+//! breaking it, e.g. a reordered rng draw or transcript write in the batched
+//! lookup / trash / permutation / advice commits. Proof bytes are a
+//! deterministic function of the params, the circuit, the instances and the
+//! prover rng, so with a seeded rng a CPU run and a GPU run must produce
+//! identical bytes.
 //!
-//! The circuit exercises every batched commit path at k = 14: two advice phases with a
-//! challenge, two lookups, copy constraints over six equality columns, two trashcans
-//! (additive selectors) and a committed instance column. Two proofs are produced:
+//! The circuit exercises every batched commit path at k = 14: two advice phases
+//! with a challenge, two lookups, copy constraints over six equality columns,
+//! two trashcans (additive selectors) and a committed instance column. Two
+//! proofs are produced:
 //!   * "single": one circuit, with the first instance column in committed form;
-//!   * "multi": two circuits in one proof, so the commitments that the GPU prover
-//!     batches across circuits must be distributed back in order. Its instances are all
-//!     plain: with committed instances, upstream's prover hashes each circuit's
-//!     commitment and plain instances together, while the verifier hashes every
-//!     circuit's commitments first, so a multi-circuit proof with committed instances
-//!     does not verify on the CPU either.
+//!   * "multi": two circuits in one proof, so the commitments that the GPU
+//!     prover batches across circuits must be distributed back in order. Its
+//!     instances are all plain: with committed instances, upstream's prover
+//!     hashes each circuit's commitment and plain instances together, while the
+//!     verifier hashes every circuit's commitments first, so a multi-circuit
+//!     proof with committed instances does not verify on the CPU either.
 //!
-//! Each proof is verified with the final MSMs evaluated by BLST directly (never through
-//! the GPU dispatch), so a GPU-produced proof is always checked on the CPU.
+//! Each proof is verified with the final MSMs evaluated by BLST directly (never
+//! through the GPU dispatch), so a GPU-produced proof is always checked on the
+//! CPU.
 //!
-//! Every run, on any device and with or without `gpu`, asserts that each proof's
-//! blake2b-128 fingerprint is `EXPECTED_FINGERPRINTS`: the bytes upstream's CPU prover
-//! (midnight-proofs 0.7.3) emits for this circuit and these seeds. The bytes also depend
-//! on the versions of the dependencies (this workspace does not pin them in git): after a
-//! dependency update, or if an upstream prover change legitimately changes them, check
-//! that pristine upstream 0.7.3 built with the same `Cargo.lock` prints the same values,
-//! then regenerate the constants from a build without `gpu` (or a `MIDNIGHT_DEVICE=cpu`
-//! run), which prints them.
+//! Every run, on any device and with or without `gpu`, asserts that each
+//! proof's blake2b-128 fingerprint is `EXPECTED_FINGERPRINTS`: the bytes
+//! upstream's CPU prover (midnight-proofs 0.7.3) emits for this circuit and
+//! these seeds. The bytes also depend on the versions of the dependencies (this
+//! workspace does not pin them in git): after a dependency update, or if an
+//! upstream prover change legitimately changes them, check that pristine
+//! upstream 0.7.3 built with the same `Cargo.lock` prints the same values, then
+//! regenerate the constants from a build without `gpu` (or a
+//! `MIDNIGHT_DEVICE=cpu` run), which prints them.
 //!
-//! To locate a difference, compare two runs byte by byte (the device is fixed per
-//! process: `MIDNIGHT_DEVICE` is read once):
+//! To locate a difference, compare two runs byte by byte (the device is fixed
+//! per process: `MIDNIGHT_DEVICE` is read once):
 //!   1. `FIDELITY_DUMP=<file>` writes the proof bytes;
-//!   2. `FIDELITY_EXPECT=<file>` asserts the proof bytes equal that file, reporting the
-//!      first differing byte.
+//!   2. `FIDELITY_EXPECT=<file>` asserts the proof bytes equal that file,
+//!      reporting the first differing byte.
 //!
 //! ```text
 //! MIDNIGHT_DEVICE=cpu FIDELITY_DUMP=/tmp/cpu.bin \
@@ -41,12 +46,14 @@
 //! MIDNIGHT_DEVICE=gpu MIDNIGHT_GPU_STRICT=1 FIDELITY_EXPECT=/tmp/cpu.bin \
 //!   cargo test -p midnight-proofs --release --features gpu --test gpu_proof_fidelity
 //! ```
-//! The test also builds without `gpu`, which gives the upstream CPU prover's bytes.
+//! The test also builds without `gpu`, which gives the upstream CPU prover's
+//! bytes.
 //!
-//! Under `MIDNIGHT_GPU_STRICT=1` (how every gate runs) with the GPU in use, the proofs
-//! must also have run on it: this fork's backend line launched MSMs and NTTs and nothing
-//! fell back (op counters). Without strict mode the bytes are checked whichever device
-//! ran, so a GPU that fails falls back to the CPU and the CPU's bytes are checked.
+//! Under `MIDNIGHT_GPU_STRICT=1` (how every gate runs) with the GPU in use, the
+//! proofs must also have run on it: this fork's backend line launched MSMs and
+//! NTTs and nothing fell back (op counters). Without strict mode the bytes are
+//! checked whichever device ran, so a GPU that fails falls back to the CPU and
+//! the CPU's bytes are checked.
 
 #![cfg(feature = "committed-instances")]
 
@@ -84,8 +91,9 @@ const TABLE_SIZE: u64 = 256;
 const SETUP_SEED: u64 = 0x5eed_0001;
 const PROVER_SEED: u64 = 0x5eed_0002;
 
-/// blake2b-128 of each proof as upstream's CPU prover emits it (see the module docs).
-/// `truncated-challenges` changes every challenge, so these do not apply to it.
+/// blake2b-128 of each proof as upstream's CPU prover emits it (see the module
+/// docs). `truncated-challenges` changes every challenge, so these do not apply
+/// to it.
 #[cfg(not(feature = "truncated-challenges"))]
 const EXPECTED_FINGERPRINTS: [(&str, &str); 2] = [
     ("single", "b2ba1194a0f0c76c53293b715237e23d"),
@@ -112,10 +120,11 @@ struct FidelityConfig {
     challenge: Challenge,
 }
 
-/// Row `i` holds `a_i`, `b_i`, `c_i = a_i + b_i`, `e_i = a_i * b_i` (first phase) and
-/// `d1_i = c_i + ch * e_i`, `d2_i = ch * d1_i + a_i` (second phase), where
-/// `a_0 = x` is copied from the public instance and `a_{i+1} = b_i` is a copy
-/// constraint. `a` and `b` are range-checked by lookups into `0..TABLE_SIZE`.
+/// Row `i` holds `a_i`, `b_i`, `c_i = a_i + b_i`, `e_i = a_i * b_i` (first
+/// phase) and `d1_i = c_i + ch * e_i`, `d2_i = ch * d1_i + a_i` (second phase),
+/// where `a_0 = x` is copied from the public instance and `a_{i+1} = b_i` is a
+/// copy constraint. `a` and `b` are range-checked by lookups into
+/// `0..TABLE_SIZE`.
 #[derive(Clone, Debug, Default)]
 struct FidelityCircuit {
     x: u64,
@@ -135,7 +144,8 @@ impl FidelityCircuit {
         }
     }
 
-    /// Instance columns in order: committed (`e_0..e_{COMMITTED_ROWS}`), then public (`x`).
+    /// Instance columns in order: committed (`e_0..e_{COMMITTED_ROWS}`), then
+    /// public (`x`).
     fn instances(&self) -> [Vec<Fq>; 2] {
         let committed = (0..COMMITTED_ROWS).map(|i| Fq::from(self.a(i) * self.b(i))).collect();
         [committed, vec![Fq::from(self.x)]]
@@ -299,7 +309,8 @@ impl Circuit<Fq> for FidelityCircuit {
     }
 }
 
-/// Proves `circuits` with the first `nb_committed` instance columns in committed form.
+/// Proves `circuits` with the first `nb_committed` instance columns in
+/// committed form.
 fn prove(
     params: &ParamsKZG<Bls12>,
     pk: &ProvingKey<Fq, Scheme>,
@@ -329,8 +340,8 @@ fn prove(
 }
 
 /// The BLST check's verdict on `proof`: the committed instances' commitments by
-/// BLST MSMs, `prepare`, then the pairing check with BLST alone (never through the
-/// GPU dispatch).
+/// BLST MSMs, `prepare`, then the pairing check with BLST alone (never through
+/// the GPU dispatch).
 fn blst_verdict(
     params: &ParamsKZG<Bls12>,
     vk: &VerifyingKey<Fq, Scheme>,
@@ -356,7 +367,10 @@ fn blst_verdict(
     let plain: Vec<&[&[Fq]]> = plain.iter().map(|cols| cols.as_slice()).collect();
 
     let mut transcript = CircuitTranscript::<Blake2bState>::init_from_bytes(proof);
-    Verdict::of(params, prepare::<Fq, Scheme, _>(vk, &committed, &plain, &mut transcript))
+    Verdict::of(
+        params,
+        prepare::<Fq, Scheme, _>(vk, &committed, &plain, &mut transcript),
+    )
 }
 
 fn fingerprint(bytes: &[u8]) -> String {
@@ -419,8 +433,9 @@ fn gpu_proof_fidelity() {
         },
     ];
 
-    // Under strict mode the proofs must run on the GPU: in forced GPU mode always, in
-    // Auto mode when K reaches both crossovers (the routing rule, written out).
+    // Under strict mode the proofs must run on the GPU: in forced GPU mode always,
+    // in Auto mode when K reaches both crossovers (the routing rule, written
+    // out).
     #[cfg(feature = "gpu")]
     let on_gpu = {
         use midnight_bls12_381_cuda::{config::gpu_strict, min_gpu_size, min_ntt_gpu_size};
@@ -456,8 +471,16 @@ fn gpu_proof_fidelity() {
         }
     }
 
-    assert_eq!(blst_verdict(&params, vk, &single, 1, &proof_single), Verdict::Accepted, "proof single");
-    assert_eq!(blst_verdict(&params, vk, &multi, 0, &proof_multi), Verdict::Accepted, "proof multi");
+    assert_eq!(
+        blst_verdict(&params, vk, &single, 1, &proof_single),
+        Verdict::Accepted,
+        "proof single"
+    );
+    assert_eq!(
+        blst_verdict(&params, vk, &multi, 0, &proof_multi),
+        Verdict::Accepted,
+        "proof multi"
+    );
     // Negative control: the proof with its first commitment moved to another valid
     // point still parses, and the pairing must reject it.
     let tampered = tamper_first_commitment(&proof_single);

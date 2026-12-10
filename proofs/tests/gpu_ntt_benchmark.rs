@@ -7,18 +7,20 @@
 //! of the GPU NTT is the backend's to test (its `ntt_exact` and `ntt_auto`).
 //!
 //! Run with:
-//!   cargo test --test gpu_ntt_benchmark --features gpu --release -- --ignored --nocapture
+//!   cargo test --test gpu_ntt_benchmark --features gpu --release -- --ignored
+//! --nocapture
 
 #![cfg(feature = "gpu")]
 
 mod common;
+
+use std::time::Instant;
 
 use common::{gpu_test, omega_for};
 use ff::Field;
 use midnight_curves::Fq as Scalar;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use std::time::Instant;
 
 fn cpu_fft(data: &mut [Scalar], omega: Scalar, k: u32) {
     midnight_curves::fft::best_fft(data, omega, k);
@@ -43,7 +45,8 @@ fn bench_size(k: u32, reps: usize) -> (f64, f64, f64) {
         // GPU forward
         let mut g = original.clone();
         let t = Instant::now();
-        midnight_proofs::gpu_accel::backend::ntt::forward_ntt_inplace_auto(&mut g).expect("GPU NTT failed");
+        midnight_proofs::gpu_accel::backend::ntt::forward_ntt_inplace_auto(&mut g)
+            .expect("GPU NTT failed");
         gpu_fwd.push(t.elapsed().as_secs_f64() * 1000.0);
 
         // CPU forward (reference + timing)
@@ -56,7 +59,8 @@ fn bench_size(k: u32, reps: usize) -> (f64, f64, f64) {
 
         // GPU inverse (includes 1/n): roundtrip must give back the input
         let t = Instant::now();
-        midnight_proofs::gpu_accel::backend::ntt::inverse_ntt_inplace_auto(&mut g).expect("GPU iNTT failed");
+        midnight_proofs::gpu_accel::backend::ntt::inverse_ntt_inplace_auto(&mut g)
+            .expect("GPU iNTT failed");
         gpu_inv.push(t.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(g, original, "GPU NTT roundtrip != identity at K={}", k);
 
@@ -83,7 +87,8 @@ fn gpu_ntt_benchmark() {
     // Domain init + CUDA context warmup (paid once, outside timings)
     {
         let mut warm: Vec<Scalar> = (0..4096).map(|i| Scalar::from(i as u64)).collect();
-        midnight_proofs::gpu_accel::backend::ntt::forward_ntt_inplace_auto(&mut warm).expect("warmup failed");
+        midnight_proofs::gpu_accel::backend::ntt::forward_ntt_inplace_auto(&mut warm)
+            .expect("warmup failed");
     }
 
     println!("\nGPU NTT Benchmark (host->host in-place, prover dispatch path; median of 3):");
@@ -98,7 +103,12 @@ fn gpu_ntt_benchmark() {
         let marker = if cf / gf > 1.0 { "✓" } else { " " };
         println!(
             " {:>3} │ {:>12.2} │ {:>12.2} │ {:>12.2} │ {:>6.2}x {}",
-            k, gf, gi, cf, cf / gf, marker
+            k,
+            gf,
+            gi,
+            cf,
+            cf / gf,
+            marker
         );
     }
     println!("\nAll rows correctness-checked: GPU fwd == CPU fwd, GPU roundtrip == identity.");

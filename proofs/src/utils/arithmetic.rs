@@ -275,8 +275,8 @@ pub(crate) fn inner_product<F: PrimeField, T: Mul<F, Output = T> + Add<T, Output
 /// [`inner_product`] of polynomials taken by reference: `sum_j s_j * p_j` in
 /// one parallel pass, without cloning a polynomial or allocating an
 /// intermediate one. Exactly the polynomial `inner_product` returns through
-/// `Polynomial`'s `*` and `+`: it has the first polynomial's length, and a later
-/// polynomial contributes where it has coefficients.
+/// `Polynomial`'s `*` and `+`: it has the first polynomial's length, and a
+/// later polynomial contributes where it has coefficients.
 pub(crate) fn inner_product_refs<F: ff::Field, B: Sync>(
     polys: &[&crate::poly::Polynomial<F, B>],
     scalars: impl Iterator<Item = F>,
@@ -293,7 +293,10 @@ pub(crate) fn inner_product_refs<F: ff::Field, B: Sync>(
             }
         }
     });
-    crate::poly::Polynomial { values, _marker: std::marker::PhantomData }
+    crate::poly::Polynomial {
+        values,
+        _marker: std::marker::PhantomData,
+    }
 }
 
 pub(crate) fn msm_inner_product<E>(mut msms: Vec<MSMKZG<E>>, scalars: &[E::Fr]) -> MSMKZG<E>
@@ -414,7 +417,11 @@ fn test_inner_product_refs() {
         }
         assert_eq!(got.values, want, "lengths {lens:?}");
         if lens.iter().all(|&len| len == lens[0]) {
-            assert_eq!(got.values, inner_product(&polys, powers(x)).values, "lengths {lens:?}");
+            assert_eq!(
+                got.values,
+                inner_product(&polys, powers(x)).values,
+                "lengths {lens:?}"
+            );
         }
     }
 }

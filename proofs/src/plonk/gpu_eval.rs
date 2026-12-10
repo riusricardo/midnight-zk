@@ -35,13 +35,16 @@ use crate::{
         backend::{
             curves::Fq,
             graph_eval::{
-                self as ge, op, src, Calc, CacheReservation, Column, DeviceColumns, GraphProgram, Limbs,
-                MixedColumns, Src,
+                self as ge, op, src, CacheReservation, Calc, Column, DeviceColumns, GraphProgram,
+                Limbs, MixedColumns, Src,
             },
         },
         should_use_gpu_ntt, try_as_fq_slice, try_as_fq_slice_mut,
     },
-    poly::{commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial},
+    poly::{
+        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, ExtendedLagrangeCoeff,
+        Polynomial,
+    },
 };
 
 /// Device memory kept free beyond the estimate of a proof's needs.
@@ -91,7 +94,13 @@ impl Builder {
 
     fn emit(&mut self, o: u32, a: Src, b: Src) -> Src {
         let target = self.fresh();
-        self.calcs.push(Calc { op: o, target, a, b, ..Default::default() });
+        self.calcs.push(Calc {
+            op: o,
+            target,
+            a,
+            b,
+            ..Default::default()
+        });
         Src::indexed(src::INTERMEDIATE, target as usize)
     }
 
@@ -120,7 +129,8 @@ impl Builder {
     fn inline(&mut self, ev: &GraphEvaluator<Fq>, previous: Src) -> Src {
         let base = self.num_intermediates;
         self.num_intermediates += ev.num_intermediates as u32;
-        let constants: Vec<Src> = ev.constants.iter().map(|c| self.constant(ge::fq_limbs(c))).collect();
+        let constants: Vec<Src> =
+            ev.constants.iter().map(|c| self.constant(ge::fq_limbs(c))).collect();
         let rotations: Vec<usize> = ev.rotations.iter().map(|r| self.rotation(*r)).collect();
         let map = |v: &ValueSource| -> Src {
             match *v {
@@ -139,7 +149,10 @@ impl Builder {
             }
         };
         for info in &ev.calculations {
-            let mut c = Calc { target: base + info.target as u32, ..Default::default() };
+            let mut c = Calc {
+                target: base + info.target as u32,
+                ..Default::default()
+            };
             match &info.calculation {
                 Calculation::Add(a, b) => (c.op, c.a, c.b) = (op::ADD, map(a), map(b)),
                 Calculation::Sub(a, b) => (c.op, c.a, c.b) = (op::SUB, map(a), map(b)),
@@ -167,12 +180,18 @@ impl Builder {
     /// The program, whose last calculation writes `result` (the row's value),
     /// with its intermediates packed into reused slots.
     fn finish(mut self, result: Src) -> GraphProgram {
-        let last_writes_result = self.calcs.last().is_some_and(|c| {
-            result.kind == src::INTERMEDIATE && c.target == result.index
-        });
+        let last_writes_result = self
+            .calcs
+            .last()
+            .is_some_and(|c| result.kind == src::INTERMEDIATE && c.target == result.index);
         if !last_writes_result {
             let target = self.fresh();
-            self.calcs.push(Calc { op: op::STORE, target, a: result, ..Default::default() });
+            self.calcs.push(Calc {
+                op: op::STORE,
+                target,
+                a: result,
+                ..Default::default()
+            });
         }
         let slots = allocate_slots(&mut self.calcs, &mut self.parts, self.num_intermediates);
         GraphProgram {
@@ -305,10 +324,14 @@ fn key_columns<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>>(
         return Some(c.clone());
     }
     let host = key_host_columns(pk);
-    let reservation = ge::reserve_key_cache(ge::device_bytes(pk.vk.domain.extended_len(), host.len()))?;
+    let reservation =
+        ge::reserve_key_cache(ge::device_bytes(pk.vk.domain.extended_len(), host.len()))?;
     match ge::upload_columns(&host) {
         Ok(columns) => {
-            let c = Arc::new(CachedKey { columns, _reservation: reservation });
+            let c = Arc::new(CachedKey {
+                columns,
+                _reservation: reservation,
+            });
             *cached = Some(c.clone());
             Some(c)
         }
@@ -369,7 +392,13 @@ fn build_program<F: WithSmallOrderMulGroup<3>>(
     let product_base = pk_base + n_pk;
     let lookup_base = product_base + n_sets;
     let trash_base = lookup_base + 3 * n_lookups;
-    let layout = Layout { pk_base, product_base, n_sets, n_lookups, n_aux: trash_base + n_trash };
+    let layout = Layout {
+        pk_base,
+        product_base,
+        n_sets,
+        n_lookups,
+        n_aux: trash_base + n_trash,
+    };
     let l0_s = b.column(src::AUX, 0, 0);
     let l_last_s = b.column(src::AUX, 1, 0);
     let l_active_s = b.column(src::AUX, 2, 0);
@@ -379,7 +408,11 @@ fn build_program<F: WithSmallOrderMulGroup<3>>(
 
     // Permutations.
     if n_sets > 0 {
-        let (beta_q, g_coset, delta) = (fq_scalar(&beta)?, fq_scalar(&domain.g_coset)?, fq_scalar(&F::DELTA)?);
+        let (beta_q, g_coset, delta) = (
+            fq_scalar(&beta)?,
+            fq_scalar(&domain.g_coset)?,
+            fq_scalar(&F::DELTA)?,
+        );
         let last_rotation = -((cs.blinding_factors() + 1) as i32);
         let chunk_len = cs.degree() - 2;
         let z = |b: &mut Builder, set: usize, rot: i32| b.column(src::AUX, product_base + set, rot);
@@ -409,7 +442,11 @@ fn build_program<F: WithSmallOrderMulGroup<3>>(
         let mut current_delta = beta_q * g_coset;
         let columns = p_columns(cs);
         // Keygen makes the key's permutation cosets one per permuted column.
-        assert_eq!(n_pk, columns.len(), "one permutation coset per permuted column");
+        assert_eq!(
+            n_pk,
+            columns.len(),
+            "one permutation coset per permuted column"
+        );
         for (set, cols) in columns.chunks(chunk_len).take(n_sets).enumerate() {
             let mut left = z(&mut b, set, 1);
             for (j, &(kind, index)) in cols.iter().enumerate() {
@@ -440,7 +477,8 @@ fn build_program<F: WithSmallOrderMulGroup<3>>(
     for n in 0..n_lookups {
         let ev = evaluator.lookups.get(n).and_then(as_fq_graph)?;
         let table_value = b.inline(ev, zero_c);
-        let col = |b: &mut Builder, i: usize, rot: i32| b.column(src::AUX, lookup_base + 3 * n + i, rot);
+        let col =
+            |b: &mut Builder, i: usize, rot: i32| b.column(src::AUX, lookup_base + 3 * n + i, rot);
         let (zc, zn) = (col(&mut b, 0, 0), col(&mut b, 0, 1));
         let (a, a_prev, s) = (col(&mut b, 1, 0), col(&mut b, 1, -1), col(&mut b, 2, 0));
         let a_minus_s = b.sub(a, s);
@@ -511,7 +549,13 @@ struct Used {
     aux: Vec<bool>,
 }
 
-fn used_columns(program: &GraphProgram, n_fixed: usize, n_advice: usize, n_instance: usize, n_aux: usize) -> Used {
+fn used_columns(
+    program: &GraphProgram,
+    n_fixed: usize,
+    n_advice: usize,
+    n_instance: usize,
+    n_aux: usize,
+) -> Used {
     let mut used = Used {
         fixed: vec![false; n_fixed],
         advice: vec![false; n_advice],
@@ -545,13 +589,17 @@ fn gpu_path_applies<F: PrimeField>(ext_len: usize, y: &F) -> bool {
 }
 
 /// Device memory the GPU path needs for a domain of `ext_len` rows: the proof's
-/// columns the program reads (from `product_base` on, the auxiliary ones are the
-/// proof's), the key's it reads unless they are cached on the device, the running
-/// values, the kernel's scratch and the NTT's batch, and a margin.
+/// columns the program reads (from `product_base` on, the auxiliary ones are
+/// the proof's), the key's it reads unless they are cached on the device, the
+/// running values, the kernel's scratch and the NTT's batch, and a margin.
 fn device_bytes_needed(ext_len: usize, used: &Used, product_base: usize, key_cached: bool) -> u64 {
     let count = |columns: &[bool]| columns.iter().filter(|u| **u).count();
     let proof = count(&used.advice) + count(&used.instance) + count(&used.aux[product_base..]);
-    let key = if key_cached { 0 } else { count(&used.fixed) + count(&used.aux[..product_base]) };
+    let key = if key_cached {
+        0
+    } else {
+        count(&used.fixed) + count(&used.aux[..product_base])
+    };
     ge::device_bytes(ext_len, proof + key + 1) + (512 << 20) + MEMORY_MARGIN
 }
 
@@ -612,16 +660,24 @@ where
     // A backend without the evaluation does not match this build: reported
     // (fatal under strict mode), then the CPU computes the quotient.
     if !ge::is_available() {
-        note_gpu_fallback("graph evaluation (quotient numerator)", "the CUDA backend provides no graph evaluation");
+        note_gpu_fallback(
+            "graph evaluation (quotient numerator)",
+            "the CUDA backend provides no graph evaluation",
+        );
         return None;
     }
     // One entry per circuit of the proof: the prover builds them so, and a
     // mismatch is a bug to report, not a reason to compute on the CPU.
     let n_circuits = advice_polys.len();
     assert!(
-        [instance_polys.len(), lookups.len(), trashcans.len(), permutations.len()]
-            .iter()
-            .all(|&n| n == n_circuits),
+        [
+            instance_polys.len(),
+            lookups.len(),
+            trashcans.len(),
+            permutations.len()
+        ]
+        .iter()
+        .all(|&n| n == n_circuits),
         "the quotient's per-circuit inputs differ in number"
     );
     let n_sets = permutations.first().map_or(0, |p| p.sets.len());
@@ -640,17 +696,24 @@ where
     let n_advice = advice_polys.first().map_or(0, |a| a.len());
     let n_instance = instance_polys.first().map_or(0, |i| i.len());
     let used = used_columns(&program, n_fixed, n_advice, n_instance, layout.n_aux);
-    let proof_aux: Vec<usize> = (layout.product_base..layout.n_aux).filter(|&j| used.aux[j]).collect();
+    let proof_aux: Vec<usize> =
+        (layout.product_base..layout.n_aux).filter(|&j| used.aux[j]).collect();
     let advice_used: Vec<usize> = (0..n_advice).filter(|&c| used.advice[c]).collect();
     let instance_used: Vec<usize> = (0..n_instance).filter(|&c| used.instance[c]).collect();
 
     let key = key_columns(pk);
-    if !fits(ge::device_memory(), device_bytes_needed(ext_len, &used, layout.product_base, key.is_some())) {
+    if !fits(
+        ge::device_memory(),
+        device_bytes_needed(ext_len, &used, layout.product_base, key.is_some()),
+    ) {
         return None;
     }
 
     let (Some(scalars), Some(omega), Some(g_coset)) = (
-        [beta, gamma, theta, trash_challenge, y].iter().map(fq_scalar).collect::<Option<Vec<Fq>>>(),
+        [beta, gamma, theta, trash_challenge, y]
+            .iter()
+            .map(fq_scalar)
+            .collect::<Option<Vec<Fq>>>(),
         fq_scalar(&domain.get_extended_omega()),
         fq_scalar(&domain.g_coset),
     ) else {
@@ -716,7 +779,11 @@ where
         // (in its device order: fixed, permutation cosets, then the three).
         let mut aux: Vec<Option<Column>> = vec![None; layout.n_aux];
         for j in (0..layout.product_base).filter(|&j| used.aux[j]) {
-            let k = if j < layout.pk_base { n_fixed + n_pk + j } else { n_fixed + (j - layout.pk_base) };
+            let k = if j < layout.pk_base {
+                n_fixed + n_pk + j
+            } else {
+                n_fixed + (j - layout.pk_base)
+            };
             aux[j] = Some(key_col(k));
         }
         for (pos, &j) in proof_aux.iter().enumerate() {
@@ -725,7 +792,12 @@ where
 
         let result = ge::eval_graph_mixed(
             &program,
-            MixedColumns { fixed: &fixed, advice: &advice_cols, instance: &instance_cols, aux: &aux },
+            MixedColumns {
+                fixed: &fixed,
+                advice: &advice_cols,
+                instance: &instance_cols,
+                aux: &aux,
+            },
             challenges,
             scalars,
             rot_scale,
@@ -767,7 +839,9 @@ mod tests {
                     let f = load(&c.c, &inter);
                     let mut v = load(&c.a, &inter);
                     for k in 0..c.parts_len {
-                        v = v.wrapping_mul(f).wrapping_add(load(&p.parts[(c.parts_offset + k) as usize], &inter));
+                        v = v
+                            .wrapping_mul(f)
+                            .wrapping_add(load(&p.parts[(c.parts_offset + k) as usize], &inter));
                     }
                     v
                 }
@@ -814,7 +888,11 @@ mod tests {
             num_intermediates: b.num_intermediates,
         };
         let packed = b.finish(interm(target));
-        assert!(packed.num_intermediates < unpacked.num_intermediates / 4, "{}", packed.num_intermediates);
+        assert!(
+            packed.num_intermediates < unpacked.num_intermediates / 4,
+            "{}",
+            packed.num_intermediates
+        );
         for inputs in [[1u64, 2, 3, 4], [5, 0, 9, 1 << 40], [u64::MAX, 3, 7, 11]] {
             assert_eq!(run(&packed, &inputs), run(&unpacked, &inputs));
         }
@@ -824,7 +902,12 @@ mod tests {
     fn read_before_write_stays_out_of_range() {
         // An intermediate never written (1), and one past the program's (2).
         for read in [1, 2] {
-            let mut calcs = vec![Calc { op: op::STORE, target: 0, a: interm(read), ..Default::default() }];
+            let mut calcs = vec![Calc {
+                op: op::STORE,
+                target: 0,
+                a: interm(read),
+                ..Default::default()
+            }];
             let slots = allocate_slots(&mut calcs, &mut [], 2);
             assert_eq!(slots, 1);
             assert!(calcs[0].a.index >= slots, "read of {read}");
@@ -876,12 +959,18 @@ mod tests {
             num_intermediates: calculations.len(),
             calculations: calculations
                 .into_iter()
-                .map(|(calculation, target)| CalculationInfo { calculation, target })
+                .map(|(calculation, target)| CalculationInfo {
+                    calculation,
+                    target,
+                })
                 .collect(),
         };
         // r1 = a0 + a1; then a0 * a2 in the second evaluator's intermediate 0,
         // read with r1 (its previous value): r2 = a0 * a2 + r1.
-        let first = ev(vec![(Calculation::Add(V::Advice(0, 0), V::Advice(1, 0)), 0)]);
+        let first = ev(vec![(
+            Calculation::Add(V::Advice(0, 0), V::Advice(1, 0)),
+            0,
+        )]);
         let second = ev(vec![
             (Calculation::Mul(V::Advice(0, 0), V::Advice(2, 0)), 0),
             (Calculation::Add(V::Intermediate(0), V::PreviousValue()), 1),
@@ -904,15 +993,28 @@ mod tests {
             aux: vec![false, true, false, true, true],
         };
         let bytes = |columns: u64| columns * 32 * 1024 + (512 << 20) + (128 << 20);
-        assert_eq!(device_bytes_needed(1024, &used, 3, true), bytes(3 + 1 + 2 + 1));
-        assert_eq!(device_bytes_needed(1024, &used, 3, false), bytes(3 + 1 + 2 + 2 + 1 + 1));
+        assert_eq!(
+            device_bytes_needed(1024, &used, 3, true),
+            bytes(3 + 1 + 2 + 1)
+        );
+        assert_eq!(
+            device_bytes_needed(1024, &used, 3, false),
+            bytes(3 + 1 + 2 + 2 + 1 + 1)
+        );
     }
 
     #[test]
     fn the_gpu_path_takes_fq_where_the_ntt_goes_to_the_gpu() {
         for rows in [2usize, 1 << 20] {
-            assert_eq!(gpu_path_applies(rows, &Fq::ONE), should_use_gpu_ntt(rows), "Fq, {rows} rows");
-            assert!(!gpu_path_applies(rows, &midnight_curves::Fp::ONE), "another field, {rows} rows");
+            assert_eq!(
+                gpu_path_applies(rows, &Fq::ONE),
+                should_use_gpu_ntt(rows),
+                "Fq, {rows} rows"
+            );
+            assert!(
+                !gpu_path_applies(rows, &midnight_curves::Fp::ONE),
+                "another field, {rows} rows"
+            );
         }
     }
 
@@ -925,6 +1027,9 @@ mod tests {
 
     #[test]
     fn key_columns_print_whether_they_are_cached() {
-        assert_eq!(format!("{:?}", KeyColumns::default()), "KeyColumns { cached: false }");
+        assert_eq!(
+            format!("{:?}", KeyColumns::default()),
+            "KeyColumns { cached: false }"
+        );
     }
 }

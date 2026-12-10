@@ -17,7 +17,7 @@ pub mod dev;
 pub mod utils;
 
 /// GPU acceleration bridge module.
-/// 
+///
 /// Provides a thin integration layer between midnight-proofs and the
 /// GPU acceleration backend. Use this module for all GPU-related operations.
 #[cfg(feature = "gpu")]

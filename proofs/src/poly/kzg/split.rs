@@ -136,13 +136,18 @@ pub(crate) fn plan_with(estimates: &[Estimate]) -> Vec<bool> {
     }
     // GPU time of each MSM; an unmeasured one counts as the batch's mean.
     let known: Vec<f64> = estimates.iter().filter_map(|e| e.gpu).collect();
-    let mean = if known.is_empty() { None } else { Some(known.iter().sum::<f64>() / known.len() as f64) };
+    let mean = if known.is_empty() {
+        None
+    } else {
+        Some(known.iter().sum::<f64>() / known.len() as f64)
+    };
     if let Some(mean) = mean {
         let gpu: Vec<f64> = estimates.iter().map(|e| e.gpu.unwrap_or(mean)).collect();
         // Move MSMs to the CPU, lowest CPU-to-GPU ratio first, while the time
         // until both devices are done keeps dropping.
-        let mut order: Vec<(f64, usize)> =
-            (0..n).filter_map(|i| estimates[i].cpu.map(|c| (c / gpu[i].max(f64::MIN_POSITIVE), i))).collect();
+        let mut order: Vec<(f64, usize)> = (0..n)
+            .filter_map(|i| estimates[i].cpu.map(|c| (c / gpu[i].max(f64::MIN_POSITIVE), i)))
+            .collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (mut cpu_total, mut gpu_total) = (0.0f64, gpu.iter().sum::<f64>());
         for (_, i) in order {
@@ -179,9 +184,16 @@ pub(crate) fn record_batch(
     gpu_time: Duration,
     gpu_failed: bool,
 ) {
-    let gpu_classes: Vec<MsmClass> =
-        classes.iter().zip(on_cpu).filter(|(_, cpu)| !**cpu).map(|(class, _)| *class).collect();
-    record(cpu, (!gpu_failed).then_some((gpu_classes.as_slice(), gpu_time)));
+    let gpu_classes: Vec<MsmClass> = classes
+        .iter()
+        .zip(on_cpu)
+        .filter(|(_, cpu)| !**cpu)
+        .map(|(class, _)| *class)
+        .collect();
+    record(
+        cpu,
+        (!gpu_failed).then_some((gpu_classes.as_slice(), gpu_time)),
+    );
 }
 
 /// Records a batch: the time of each CPU MSM, and the GPU's MSMs with the time
@@ -278,7 +290,11 @@ mod tests {
             panic!("a proof that panics");
         });
         assert!(failed.is_err());
-        assert_eq!(count.load(Ordering::Relaxed), 1, "a panicked proof is no longer counted");
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "a panicked proof is no longer counted"
+        );
         drop(first);
         assert_eq!(count.load(Ordering::Relaxed), 0);
     }
@@ -301,8 +317,15 @@ mod tests {
         use rand_core::OsRng;
         let n = 1 << 10;
         let dense: Vec<Fq> = (0..n).map(|_| Fq::random(OsRng)).collect();
-        let sparse_small: Vec<Fq> =
-            (0..n).map(|i| if i % 4 == 0 { Fq::from(i as u64) } else { Fq::ZERO }).collect();
+        let sparse_small: Vec<Fq> = (0..n)
+            .map(|i| {
+                if i % 4 == 0 {
+                    Fq::from(i as u64)
+                } else {
+                    Fq::ZERO
+                }
+            })
+            .collect();
         let d = MsmClass::of(&dense);
         let s = MsmClass::of(&sparse_small);
         assert_eq!((d.log_size, d.zero_quarter, d.small), (10, 0, false));
@@ -312,9 +335,24 @@ mod tests {
 
     #[test]
     fn the_zero_share_is_counted_in_quarters() {
-        for (zeros, quarter) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3), (7, 3), (8, 3)] {
-            let scalars: Vec<Fq> = (0..8u64).map(|i| if i < zeros { Fq::ZERO } else { Fq::from(i + 1) }).collect();
-            assert_eq!(MsmClass::of(&scalars).zero_quarter, quarter, "{zeros} zeros of 8");
+        for (zeros, quarter) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (3, 1),
+            (4, 2),
+            (5, 2),
+            (6, 3),
+            (7, 3),
+            (8, 3),
+        ] {
+            let scalars: Vec<Fq> =
+                (0..8u64).map(|i| if i < zeros { Fq::ZERO } else { Fq::from(i + 1) }).collect();
+            assert_eq!(
+                MsmClass::of(&scalars).zero_quarter,
+                quarter,
+                "{zeros} zeros of 8"
+            );
         }
     }
 
@@ -322,8 +360,15 @@ mod tests {
     fn the_sample_spans_the_whole_batch() {
         // Small scalars at even positions, large ones at odd: the sample takes
         // every second scalar of 128 (64 samples), so it sees the small ones.
-        let scalars: Vec<Fq> =
-            (0..128u64).map(|i| if i % 2 == 0 { Fq::from(i + 1) } else { -Fq::from(i + 1) }).collect();
+        let scalars: Vec<Fq> = (0..128u64)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Fq::from(i + 1)
+                } else {
+                    -Fq::from(i + 1)
+                }
+            })
+            .collect();
         assert!(MsmClass::of(&scalars).small);
     }
 
@@ -351,11 +396,25 @@ mod tests {
     #[test]
     fn a_recorded_batch_updates_the_estimates_the_plan_reads() {
         // Classes no batch of a real proof has (the table is process-wide).
-        let cpu_class = MsmClass { log_size: 40, zero_quarter: 1, small: true };
-        let gpu_class = MsmClass { log_size: 41, zero_quarter: 2, small: false };
+        let cpu_class = MsmClass {
+            log_size: 40,
+            zero_quarter: 1,
+            small: true,
+        };
+        let gpu_class = MsmClass {
+            log_size: 41,
+            zero_quarter: 2,
+            small: false,
+        };
         let two_gpu_msms = [gpu_class, gpu_class];
-        record(&[(cpu_class, Duration::from_secs(2))], Some((&two_gpu_msms, Duration::from_secs(4))));
-        assert_eq!(estimates_of(&[cpu_class, gpu_class]), vec![est(Some(2.0), None), est(None, Some(2.0))]);
+        record(
+            &[(cpu_class, Duration::from_secs(2))],
+            Some((&two_gpu_msms, Duration::from_secs(4))),
+        );
+        assert_eq!(
+            estimates_of(&[cpu_class, gpu_class]),
+            vec![est(Some(2.0), None), est(None, Some(2.0))]
+        );
         let classes = [gpu_class, cpu_class, gpu_class, gpu_class];
         assert_eq!(plan(&classes), plan_with(&estimates_of(&classes)));
     }
@@ -363,10 +422,23 @@ mod tests {
     #[test]
     fn a_batch_records_the_gpu_time_for_its_gpu_share_only() {
         // Classes no batch of a real proof has (the table is process-wide).
-        let class = |log_size| MsmClass { log_size, zero_quarter: 0, small: true };
+        let class = |log_size| MsmClass {
+            log_size,
+            zero_quarter: 0,
+            small: true,
+        };
         let (a, b, c) = (class(42), class(43), class(44));
-        record_batch(&[a, b, b], &[true, false, false], &[(a, Duration::from_secs(1))], Duration::from_secs(6), false);
-        assert_eq!(estimates_of(&[a, b]), vec![est(Some(1.0), None), est(None, Some(3.0))]);
+        record_batch(
+            &[a, b, b],
+            &[true, false, false],
+            &[(a, Duration::from_secs(1))],
+            Duration::from_secs(6),
+            false,
+        );
+        assert_eq!(
+            estimates_of(&[a, b]),
+            vec![est(Some(1.0), None), est(None, Some(3.0))]
+        );
         // One of the GPU's MSMs failed: the batch's time is not the GPU's.
         record_batch(&[c], &[false], &[], Duration::from_secs(5), true);
         assert_eq!(estimates_of(&[c]), vec![est(None, None)]);
@@ -379,13 +451,21 @@ mod tests {
 
     #[test]
     fn an_unmeasured_gpu_time_counts_as_the_mean_of_the_measured() {
-        let estimates = [est(Some(1.0), Some(1.0)), est(Some(1.0), Some(2.0)), est(Some(2.0), None)];
+        let estimates = [
+            est(Some(1.0), Some(1.0)),
+            est(Some(1.0), Some(2.0)),
+            est(Some(2.0), None),
+        ];
         assert_eq!(plan_with(&estimates), vec![true, true, false]);
     }
 
     #[test]
     fn the_lowest_cpu_to_gpu_ratio_goes_first() {
-        let estimates = [est(Some(1.0), Some(1.0)), est(Some(1.0), Some(1.0)), est(Some(1.0), Some(2.0))];
+        let estimates = [
+            est(Some(1.0), Some(1.0)),
+            est(Some(1.0), Some(1.0)),
+            est(Some(1.0), Some(2.0)),
+        ];
         assert_eq!(plan_with(&estimates), vec![false, false, true]);
     }
 

@@ -20,8 +20,8 @@ use midnight_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
     gpu_accel::backend::diag::OpKind,
     plonk::{
-        create_proof, keygen_pk, keygen_vk_with_k, prepare, Advice, Circuit, Column, ConstraintSystem,
-        Constraints, Error, Expression, Selector, TableColumn,
+        create_proof, keygen_pk, keygen_vk_with_k, prepare, Advice, Circuit, Column,
+        ConstraintSystem, Constraints, Error, Expression, Selector, TableColumn,
     },
     poly::{
         kzg::{params::ParamsKZG, KZGCommitmentScheme},
@@ -68,7 +68,9 @@ impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> ShapeCircuit<EQ,
     }
 }
 
-impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> Circuit<Fq> for ShapeCircuit<EQ, LOOKUPS, TRASH> {
+impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> Circuit<Fq>
+    for ShapeCircuit<EQ, LOOKUPS, TRASH>
+{
     type Config = ShapeConfig;
     type FloorPlanner = SimpleFloorPlanner;
     #[cfg(feature = "circuit-params")]
@@ -95,7 +97,10 @@ impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> Circuit<Fq> for 
 
         let (x0, x1) = (x[0], x[1]);
         meta.create_gate("s = x0 + x1", |meta| {
-            let (a, b) = (meta.query_advice(x0, Rotation::cur()), meta.query_advice(x1, Rotation::cur()));
+            let (a, b) = (
+                meta.query_advice(x0, Rotation::cur()),
+                meta.query_advice(x1, Rotation::cur()),
+            );
             let s = meta.query_advice(s, Rotation::cur());
             Constraints::with_selector(q, vec![a + b - s])
         });
@@ -106,7 +111,10 @@ impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> Circuit<Fq> for 
         });
         for (t, (&p_t, &q_t)) in p.iter().zip(&q_trash).enumerate() {
             meta.create_gate("p = x0 * x1 + t + 1", |meta| {
-                let (a, b) = (meta.query_advice(x0, Rotation::cur()), meta.query_advice(x1, Rotation::cur()));
+                let (a, b) = (
+                    meta.query_advice(x0, Rotation::cur()),
+                    meta.query_advice(x1, Rotation::cur()),
+                );
                 let p = meta.query_advice(p_t, Rotation::cur());
                 let t = Expression::Constant(Fq::from(t as u64 + 1));
                 Constraints::with_additive_selector(q_t, vec![a * b + t - p])
@@ -119,15 +127,33 @@ impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> Circuit<Fq> for 
                 vec![(q * v, table)]
             });
         }
-        ShapeConfig { x, s, p, table, q, q_public, q_lookup, q_trash }
+        ShapeConfig {
+            x,
+            s,
+            p,
+            table,
+            q,
+            q_public,
+            q_lookup,
+            q_trash,
+        }
     }
 
-    fn synthesize(&self, config: ShapeConfig, mut layouter: impl Layouter<Fq>) -> Result<(), Error> {
+    fn synthesize(
+        &self,
+        config: ShapeConfig,
+        mut layouter: impl Layouter<Fq>,
+    ) -> Result<(), Error> {
         layouter.assign_table(
             || "range table",
             |mut table| {
                 for v in 0..PERIOD {
-                    table.assign_cell(|| "range", config.table, v, || Value::known(Fq::from(v as u64)))?;
+                    table.assign_cell(
+                        || "range",
+                        config.table,
+                        v,
+                        || Value::known(Fq::from(v as u64)),
+                    )?;
                 }
                 Ok(())
             },
@@ -147,12 +173,22 @@ impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> Circuit<Fq> for 
                     }
                     let x: Vec<u64> = (0..config.x.len()).map(|j| self.x(j, i)).collect();
                     for (j, &column) in config.x.iter().enumerate() {
-                        let cell = region.assign_advice(|| "x", column, i, || Value::known(Fq::from(x[j])))?;
+                        let cell = region.assign_advice(
+                            || "x",
+                            column,
+                            i,
+                            || Value::known(Fq::from(x[j])),
+                        )?;
                         if j < EQ {
                             cells[j].push(cell);
                         }
                     }
-                    region.assign_advice(|| "s", config.s, i, || Value::known(Fq::from(x[0] + x[1])))?;
+                    region.assign_advice(
+                        || "s",
+                        config.s,
+                        i,
+                        || Value::known(Fq::from(x[0] + x[1])),
+                    )?;
                     for (t, &column) in config.p.iter().enumerate() {
                         let p = Fq::from(x[0] * x[1] + t as u64 + 1);
                         region.assign_advice(|| "p", column, i, || Value::known(p))?;
@@ -164,7 +200,8 @@ impl<const EQ: usize, const LOOKUPS: usize, const TRASH: usize> Circuit<Fq> for 
                     }
                     if j + 1 < EQ {
                         for i in 0..self.rows - 1 {
-                            region.constrain_equal(cells[j][i + 1].cell(), cells[j + 1][i].cell())?;
+                            region
+                                .constrain_equal(cells[j][i + 1].cell(), cells[j + 1][i].cell())?;
                         }
                     }
                 }
@@ -183,7 +220,9 @@ fn permutation_sets(cs: &ConstraintSystem<Fq>) -> (usize, bool) {
 
 /// Proves `circuits` circuits of the shape on the GPU and checks the proof
 /// with BLST; returns the shape's permutation sets for the caller's claim.
-fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(circuits: usize) -> Option<(usize, bool)> {
+fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(
+    circuits: usize,
+) -> Option<(usize, bool)> {
     let _gpu = gpu_test()?;
     let k = gpu_ntt_k(10);
     let rows = 1usize << (k - 1);
@@ -194,13 +233,21 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(circui
     let vk = pk.get_vk();
     let cs = vk.cs();
     assert_eq!(
-        (cs.permutation().get_columns().len(), cs.lookups().len(), cs.trashcans().len()),
+        (
+            cs.permutation().get_columns().len(),
+            cs.lookups().len(),
+            cs.trashcans().len()
+        ),
         (EQ, LOOKUPS, TRASH),
         "the shape's arguments"
     );
 
-    let circuits: Vec<ShapeCircuit<EQ, LOOKUPS, TRASH>> =
-        (0..circuits).map(|c| ShapeCircuit { rows, offset: 5 * c as u64 + 3 }).collect();
+    let circuits: Vec<ShapeCircuit<EQ, LOOKUPS, TRASH>> = (0..circuits)
+        .map(|c| ShapeCircuit {
+            rows,
+            offset: 5 * c as u64 + 3,
+        })
+        .collect();
     let publics: Vec<Vec<Fq>> = circuits.iter().map(|c| vec![Fq::from(c.x(0, 0))]).collect();
     let instances: Vec<Vec<&[Fq]>> = publics.iter().map(|p| vec![p.as_slice()]).collect();
     let instances: Vec<&[&[Fq]]> = instances.iter().map(|i| i.as_slice()).collect();
@@ -218,11 +265,17 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(circui
         .expect("create_proof");
         transcript.finalize()
     });
-    assert!(format!("{pk:?}").contains("KeyColumns { cached: true }"), "the key's columns are not cached");
+    assert!(
+        format!("{pk:?}").contains("KeyColumns { cached: true }"),
+        "the key's columns are not cached"
+    );
 
     let committed: Vec<&[G1Projective]> = vec![&[]; circuits.len()];
     let mut transcript = CircuitTranscript::<Blake2bState>::init_from_bytes(&proof);
-    let verdict = Verdict::of(&params, prepare::<Fq, Scheme, _>(vk, &committed, &instances, &mut transcript));
+    let verdict = Verdict::of(
+        &params,
+        prepare::<Fq, Scheme, _>(vk, &committed, &instances, &mut transcript),
+    );
     assert_eq!(verdict, Verdict::Accepted, "the proof");
     Some(permutation_sets(cs))
 }

@@ -17,8 +17,8 @@ pub(crate) struct Committed<F: PrimeField> {
     pub(crate) trash_poly: Polynomial<F, Coeff>,
 }
 
-/// Intermediate state after computing the trash polynomial but before commitment.
-/// This enables batch committing multiple trash arguments together.
+/// Intermediate state after computing the trash polynomial but before
+/// commitment. This enables batch committing multiple trash arguments together.
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct TrashComputed<F: PrimeField> {
@@ -40,8 +40,9 @@ impl<F: WithSmallOrderMulGroup<3> + Ord> Argument<F> {
     /// graph's shared subexpressions, instead of one pass and one polynomial
     /// per expression; field arithmetic is exact, so the values are the same.
     ///
-    /// Returns `TrashComputed` which contains the trash polynomial in Lagrange form.
-    /// Call `TrashComputed::finalize` with a commitment to complete the process.
+    /// Returns `TrashComputed` which contains the trash polynomial in Lagrange
+    /// form. Call `TrashComputed::finalize` with a commitment to complete
+    /// the process.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute<'a>(
         &self,

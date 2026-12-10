@@ -1,20 +1,23 @@
 //! GPU correctness tests (GATE 0).
 //!
-//! These assert that enabling GPU acceleration never changes a computed result: GPU NTTs,
-//! KZG commitments, and full proofs must equal their CPU (midnight_curves / BLST)
-//! counterparts. They exist because the restored fork's GPU proving was UNSOUND and no
-//! test caught it:
-//!   * C1 — `EvaluationDomain::ifft` ran a FORWARD NTT on the GPU (discarded `omega_inv`).
-//!   * R1 — the GPU NTT domain was seeded with ICICLE's own root of unity, a different
-//!     primitive 2^32-th root than `midnight_curves::Fq::ROOT_OF_UNITY`, so every GPU NTT
-//!     was a permutation of the CPU basis.
+//! These assert that enabling GPU acceleration never changes a computed result:
+//! GPU NTTs, KZG commitments, and full proofs must equal their CPU
+//! (midnight_curves / BLST) counterparts. They exist because the restored
+//! fork's GPU proving was UNSOUND and no test caught it:
+//!   * C1 — `EvaluationDomain::ifft` ran a FORWARD NTT on the GPU (discarded
+//!     `omega_inv`).
+//!   * R1 — the GPU NTT domain was seeded with ICICLE's own root of unity, a
+//!     different primitive 2^32-th root than
+//!     `midnight_curves::Fq::ROOT_OF_UNITY`, so every GPU NTT was a permutation
+//!     of the CPU basis.
 //!
-//! A benchmark that created proofs but never VERIFIED them left both bugs invisible;
-//! `gpu_full_proof_verifies` below closes that gap.
+//! A benchmark that created proofs but never VERIFIED them left both bugs
+//! invisible; `gpu_full_proof_verifies` below closes that gap.
 //!
-//! Run against ours vs the closed backend via the `ICICLE_BACKEND_INSTALL_DIR` A/B switch:
-//!   ICICLE_BACKEND_INSTALL_DIR=~/.local/icicle-backends/ours \
-//!     cargo test --test gpu_correctness --features gpu --release -- --nocapture
+//! Run against ours vs the closed backend via the `ICICLE_BACKEND_INSTALL_DIR`
+//! A/B switch:   ICICLE_BACKEND_INSTALL_DIR=~/.local/icicle-backends/ours \
+//!     cargo test --test gpu_correctness --features gpu --release --
+//! --nocapture
 
 #![cfg(feature = "gpu")]
 
@@ -26,18 +29,20 @@ use common::{
 };
 use ff::Field;
 use midnight_curves::{Bls12, Fq};
-use midnight_proofs::gpu_accel::backend::diag::OpKind;
+use midnight_proofs::{
+    gpu_accel::backend::diag::OpKind,
+    poly::{
+        commitment::PolynomialCommitmentScheme,
+        kzg::{params::ParamsKZG, KZGCommitmentScheme},
+        EvaluationDomain,
+    },
+};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
-use midnight_proofs::poly::{
-    commitment::PolynomialCommitmentScheme,
-    kzg::{params::ParamsKZG, KZGCommitmentScheme},
-    EvaluationDomain,
-};
-
-/// R1 canary: GPU forward NTT (`coeff_to_lagrange`) must equal CPU `best_fft` element-wise.
-/// This fails if the GPU domain is seeded with a root that differs from midnight_curves'.
+/// R1 canary: GPU forward NTT (`coeff_to_lagrange`) must equal CPU `best_fft`
+/// element-wise. This fails if the GPU domain is seeded with a root that
+/// differs from midnight_curves'.
 #[test]
 fn gpu_forward_ntt_matches_cpu() {
     let Some(_gpu) = gpu_test() else { return };
@@ -57,13 +62,17 @@ fn gpu_forward_ntt_matches_cpu() {
         let mut cpu = coeffs.clone();
         midnight_curves::fft::best_fft(&mut cpu, domain.get_omega(), k);
 
-        assert_eq!(&*gpu, cpu.as_slice(), "GPU forward NTT != CPU best_fft at k={k}");
+        assert_eq!(
+            &*gpu,
+            cpu.as_slice(),
+            "GPU forward NTT != CPU best_fft at k={k}"
+        );
     }
 }
 
-/// C1 canary: GPU inverse NTT (`lagrange_to_coeff`) must equal a CPU inverse, and the
-/// forward/inverse pair must round-trip. Before the fix, `lagrange_to_coeff` returned
-/// (1/n)*forward-NTT instead of the inverse.
+/// C1 canary: GPU inverse NTT (`lagrange_to_coeff`) must equal a CPU inverse,
+/// and the forward/inverse pair must round-trip. Before the fix,
+/// `lagrange_to_coeff` returned (1/n)*forward-NTT instead of the inverse.
 #[test]
 fn gpu_inverse_ntt_matches_cpu_and_roundtrips() {
     let Some(_gpu) = gpu_test() else { return };
@@ -87,16 +96,25 @@ fn gpu_inverse_ntt_matches_cpu_and_roundtrips() {
         for v in cpu.iter_mut() {
             *v *= n_inv;
         }
-        assert_eq!(&*gpu_coeff, cpu.as_slice(), "GPU inverse NTT != CPU at k={k}");
+        assert_eq!(
+            &*gpu_coeff,
+            cpu.as_slice(),
+            "GPU inverse NTT != CPU at k={k}"
+        );
 
         // Round-trip: forward(inverse(x)) == x.
         let back = domain.coeff_to_lagrange(gpu_coeff);
-        assert_eq!(&*back, evals.as_slice(), "GPU ifft/fft round-trip failed at k={k}");
+        assert_eq!(
+            &*back,
+            evals.as_slice(),
+            "GPU ifft/fft round-trip failed at k={k}"
+        );
     }
 }
 
-/// Overall commit correctness: a GPU KZG Lagrange commitment must equal the BLST result,
-/// at sizes the routing sends to the GPU (the commit's cached-bases MSM).
+/// Overall commit correctness: a GPU KZG Lagrange commitment must equal the
+/// BLST result, at sizes the routing sends to the GPU (the commit's
+/// cached-bases MSM).
 #[test]
 fn gpu_commit_lagrange_matches_blst() {
     let Some(_gpu) = gpu_test() else { return };
@@ -116,12 +134,16 @@ fn gpu_commit_lagrange_matches_blst() {
             KZGCommitmentScheme::<Bls12>::commit_lagrange(&params, &lag)
         });
 
-        assert_eq!(gpu_c, blst_commit_lagrange(&params, &lag), "GPU commit_lagrange != BLST at k={k}");
+        assert_eq!(
+            gpu_c,
+            blst_commit_lagrange(&params, &lag),
+            "GPU commit_lagrange != BLST at k={k}"
+        );
     }
 }
 
-/// C2 canary: after `downsize`, the GPU base cache must be invalidated so commitments use
-/// the downsized bases (not the stale larger-domain cache).
+/// C2 canary: after `downsize`, the GPU base cache must be invalidated so
+/// commitments use the downsized bases (not the stale larger-domain cache).
 #[test]
 fn gpu_downsize_invalidates_base_cache() {
     let Some(_gpu) = gpu_test() else { return };
@@ -151,33 +173,39 @@ fn gpu_downsize_invalidates_base_cache() {
         KZGCommitmentScheme::<Bls12>::commit_lagrange(&params, &lag_small)
     });
 
-    assert_eq!(gpu_c, blst_commit_lagrange(&params, &lag_small), "downsized GPU commit != BLST (stale cache?)");
+    assert_eq!(
+        gpu_c,
+        blst_commit_lagrange(&params, &lag_small),
+        "downsized GPU commit != BLST (stale cache?)"
+    );
 }
 
 // =============================================================================
-// End-to-end: a full GPU-accelerated proof must VERIFY (the ultimate GATE-0 gate).
+// End-to-end: a full GPU-accelerated proof must VERIFY (the ultimate GATE-0
+// gate).
 // =============================================================================
 
 mod e2e {
-    use super::*;
     use blake2b_simd::State as Blake2bState;
     use midnight_proofs::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         plonk::{
             create_proof as create_plonk_proof, keygen_pk, keygen_vk,
-            prepare as prepare_plonk_proof, Advice, Circuit, Column, Constraints,
-            ConstraintSystem, Error, Selector,
+            prepare as prepare_plonk_proof, Advice, Circuit, Column, ConstraintSystem, Constraints,
+            Error, Selector,
         },
         poly::{commitment::Guard, Rotation},
         transcript::{CircuitTranscript, Transcript},
     };
 
-    /// Domain-filling circuit: 8 advice columns over half the domain, so polynomial
-    /// sizes equal the domain size and the GPU NTT/MSM paths are exercised. Its gates
-    /// are not identically zero (a2 = a0 * a1, and a3 on the next row = a3 + a0) and
-    /// a copy constraint ties a4 to a0 (the permutation argument), so the quotient,
-    /// the extended-domain NTTs and the quotient's evaluation must be right for the
-    /// proof to verify.
+    use super::*;
+
+    /// Domain-filling circuit: 8 advice columns over half the domain, so
+    /// polynomial sizes equal the domain size and the GPU NTT/MSM paths are
+    /// exercised. Its gates are not identically zero (a2 = a0 * a1, and a3
+    /// on the next row = a3 + a0) and a copy constraint ties a4 to a0 (the
+    /// permutation argument), so the quotient, the extended-domain NTTs and
+    /// the quotient's evaluation must be right for the proof to verify.
     #[derive(Clone)]
     struct DomainFillingCircuit {
         k: u32,
@@ -225,7 +253,10 @@ mod e2e {
                 let a3_next = vc.query_advice(advice_cols[3], Rotation::next());
                 Constraints::with_selector(selector, vec![a2 - a0.clone() * a1, a3_next - a3 - a0])
             });
-            DomainFillingConfig { advice_cols, selector }
+            DomainFillingConfig {
+                advice_cols,
+                selector,
+            }
         }
 
         fn synthesize(
@@ -279,8 +310,8 @@ mod e2e {
         let params = ParamsKZG::<Bls12>::unsafe_setup(k, &mut rng);
         let circuit = DomainFillingCircuit { k, fill_ratio: 0.5 };
 
-        let vk = keygen_vk::<_, KZGCommitmentScheme<Bls12>, _>(&params, &circuit)
-            .expect("keygen_vk");
+        let vk =
+            keygen_vk::<_, KZGCommitmentScheme<Bls12>, _>(&params, &circuit).expect("keygen_vk");
         let pk = keygen_pk(vk, &circuit).expect("keygen_pk");
 
         let mut transcript = CircuitTranscript::<Blake2bState>::init();
@@ -312,21 +343,35 @@ mod e2e {
         // The verifier's own check: its MSMs are routed by size, so on the GPU
         // under forced GPU mode.
         let verifies = |bytes: &[u8]| {
-            prepare(bytes).expect("the proof parses").verify(&params.verifier_params()).is_ok()
+            prepare(bytes)
+                .expect("the proof parses")
+                .verify(&params.verifier_params())
+                .is_ok()
         };
         let tampered = tamper_first_commitment(&proof);
-        assert_eq!(Verdict::of(&params, prepare(&proof)), Verdict::Accepted, "GPU-generated proof, k={k}");
+        assert_eq!(
+            Verdict::of(&params, prepare(&proof)),
+            Verdict::Accepted,
+            "GPU-generated proof, k={k}"
+        );
         assert_eq!(
             Verdict::of(&params, prepare(&tampered)),
             Verdict::Rejected,
             "a proof with a moved commitment, k={k}"
         );
-        assert!(verifies(&proof), "the verifier rejects the GPU-generated proof, k={k}");
-        assert!(!verifies(&tampered), "the verifier accepts a proof with a moved commitment, k={k}");
+        assert!(
+            verifies(&proof),
+            "the verifier rejects the GPU-generated proof, k={k}"
+        );
+        assert!(
+            !verifies(&tampered),
+            "the verifier accepts a proof with a moved commitment, k={k}"
+        );
     }
 
-    /// From the smallest size both crossovers send to the GPU: every proof launches GPU
-    /// MSMs and NTTs on this fork's backend line, with no fallback.
+    /// From the smallest size both crossovers send to the GPU: every proof
+    /// launches GPU MSMs and NTTs on this fork's backend line, with no
+    /// fallback.
     #[test]
     fn gpu_full_proof_verifies() {
         let Some(_gpu) = gpu_test() else { return };

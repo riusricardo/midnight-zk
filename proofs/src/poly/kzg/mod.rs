@@ -88,18 +88,23 @@ where
         #[cfg(feature = "trace-kzg")]
         let start = std::time::Instant::now();
         #[cfg(feature = "trace-kzg")]
-        eprintln!("[KZG::commit] Committing to polynomial of degree {}", polynomial.len());
-        
+        eprintln!(
+            "[KZG::commit] Committing to polynomial of degree {}",
+            polynomial.len()
+        );
+
         // Use polynomial directly via Deref - no allocation needed
         let scalars: &[E::Fr] = &**polynomial;
         let size = scalars.len();
         assert!(params.g.len() >= size);
-        
+
         // Use cached GPU bases when available (following ingonyama-zk pattern)
         #[cfg(feature = "gpu")]
         let result = {
-            use crate::gpu_accel::should_use_gpu;
-            use crate::poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine};
+            use crate::{
+                gpu_accel::should_use_gpu,
+                poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine},
+            };
 
             // Engines other than midnight BLS12-381 have no GPU path: CPU is
             // their intended path, so they skip it without a fallback report.
@@ -123,7 +128,9 @@ where
                     Ok(r) => r,
                     Err(e) => {
                         midnight_bls12_381_cuda::config::note_gpu_fallback(
-                            "MSM (cached bases, commit)", &format!("{:?}", e));
+                            "MSM (cached bases, commit)",
+                            &format!("{:?}", e),
+                        );
                         msm_specific::<E::G1Affine>(scalars, &params.g[..size])
                     }
                 }
@@ -131,10 +138,10 @@ where
                 msm_specific::<E::G1Affine>(scalars, &params.g[..size])
             }
         };
-        
+
         #[cfg(not(feature = "gpu"))]
         let result = msm_specific::<E::G1Affine>(scalars, &params.g[..size]);
-        
+
         #[cfg(feature = "trace-kzg")]
         eprintln!("✓  [KZG::commit] Total time: {:?}", start.elapsed());
         result
@@ -147,8 +154,11 @@ where
         #[cfg(feature = "trace-kzg")]
         let start = std::time::Instant::now();
         #[cfg(feature = "trace-kzg")]
-        eprintln!("[KZG::commit_lagrange] Committing to Lagrange polynomial of size {}", poly.len());
-        
+        eprintln!(
+            "[KZG::commit_lagrange] Committing to Lagrange polynomial of size {}",
+            poly.len()
+        );
+
         // Use polynomial directly via Deref - no allocation needed
         let scalars: &[E::Fr] = &**poly;
         let size = scalars.len();
@@ -158,8 +168,10 @@ where
         // Use cached GPU Lagrange bases when available
         #[cfg(feature = "gpu")]
         let result = {
-            use crate::gpu_accel::should_use_gpu;
-            use crate::poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine};
+            use crate::{
+                gpu_accel::should_use_gpu,
+                poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine},
+            };
 
             // Engines other than midnight BLS12-381 have no GPU path (see `commit`).
             if is_gpu_engine::<E>() && should_use_gpu(size) {
@@ -172,7 +184,9 @@ where
                     Ok(r) => r,
                     Err(e) => {
                         midnight_bls12_381_cuda::config::note_gpu_fallback(
-                            "MSM (cached bases, commit_lagrange)", &format!("{:?}", e));
+                            "MSM (cached bases, commit_lagrange)",
+                            &format!("{:?}", e),
+                        );
                         msm_specific::<E::G1Affine>(scalars, &params.g_lagrange[0..size])
                     }
                 }
@@ -180,12 +194,15 @@ where
                 msm_specific::<E::G1Affine>(scalars, &params.g_lagrange[0..size])
             }
         };
-        
+
         #[cfg(not(feature = "gpu"))]
         let result = msm_specific::<E::G1Affine>(scalars, &params.g_lagrange[0..size]);
-        
+
         #[cfg(feature = "trace-kzg")]
-        eprintln!("✓  [KZG::commit_lagrange] Total time: {:?}", start.elapsed());
+        eprintln!(
+            "✓  [KZG::commit_lagrange] Total time: {:?}",
+            start.elapsed()
+        );
         result
     }
 

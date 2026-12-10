@@ -22,14 +22,16 @@ use common::{blst_commit_coeffs, blst_commit_lagrange, gpu_msm_k, gpu_test};
 use ff::Field;
 use midnight_bls12_381_cuda::config::{device_type, gpu_fallback_count, DeviceType};
 use midnight_curves::{Bls12, Fq, G1Projective};
-use midnight_proofs::gpu_accel::backend::{
-    self,
-    diag::{gpu_op_count, OpKind},
-};
-use midnight_proofs::poly::{
-    commitment::PolynomialCommitmentScheme,
-    kzg::{params::ParamsKZG, KZGCommitmentScheme},
-    EvaluationDomain, LagrangeCoeff, Polynomial,
+use midnight_proofs::{
+    gpu_accel::backend::{
+        self,
+        diag::{gpu_op_count, OpKind},
+    },
+    poly::{
+        commitment::PolynomialCommitmentScheme,
+        kzg::{params::ParamsKZG, KZGCommitmentScheme},
+        EvaluationDomain, LagrangeCoeff, Polynomial,
+    },
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -43,7 +45,8 @@ fn gpu_msms() -> u64 {
 #[test]
 fn commitments_equal_blst_on_every_path() {
     let Some(_gpu) = gpu_test() else { return };
-    // One above the MSM crossover, so half the domain still goes to the GPU in Auto mode.
+    // One above the MSM crossover, so half the domain still goes to the GPU in Auto
+    // mode.
     let k = gpu_msm_k(12) + 1;
     let mut rng = ChaCha8Rng::seed_from_u64(11);
     let params = ParamsKZG::<Bls12>::unsafe_setup(k, &mut rng);
@@ -60,22 +63,45 @@ fn commitments_equal_blst_on_every_path() {
     let refs: Vec<&Polynomial<Fq, LagrangeCoeff>> = polys.iter().collect();
     let want: Vec<G1Projective> = polys.iter().map(|p| blst_commit_lagrange(&params, p)).collect();
 
-    assert!(params.commit_lagrange_batch(&[]).is_empty(), "an empty batch commits nothing");
+    assert!(
+        params.commit_lagrange_batch(&[]).is_empty(),
+        "an empty batch commits nothing"
+    );
 
     let before = gpu_msms();
-    assert_eq!(params.commit_lagrange_batch(&refs[..1]), want[..1], "a batch of one");
-    assert_eq!(gpu_msms() - before, 1, "a batch of one is one GPU commitment");
+    assert_eq!(
+        params.commit_lagrange_batch(&refs[..1]),
+        want[..1],
+        "a batch of one"
+    );
+    assert_eq!(
+        gpu_msms() - before,
+        1,
+        "a batch of one is one GPU commitment"
+    );
 
     let before = gpu_msms();
-    assert_eq!(params.commit_lagrange_batch(&refs), want, "a batch of {BATCH}");
+    assert_eq!(
+        params.commit_lagrange_batch(&refs),
+        want,
+        "a batch of {BATCH}"
+    );
     let on_gpu = gpu_msms() - before;
     if device_type() == DeviceType::Auto {
-        assert_eq!(on_gpu, BATCH as u64 - 1, "Auto: the first batch probes the CPU with one MSM");
+        assert_eq!(
+            on_gpu,
+            BATCH as u64 - 1,
+            "Auto: the first batch probes the CPU with one MSM"
+        );
     } else {
-        assert_eq!(on_gpu, BATCH as u64, "forced GPU: every MSM of the batch on the GPU");
+        assert_eq!(
+            on_gpu, BATCH as u64,
+            "forced GPU: every MSM of the batch on the GPU"
+        );
     }
 
-    // Coefficient form: 2^k coefficients, and 2^(k-1) (an MSM over a prefix of the bases).
+    // Coefficient form: 2^k coefficients, and 2^(k-1) (an MSM over a prefix of the
+    // bases).
     for log in [k, k - 1] {
         let coeffs: Vec<Fq> = (0..1usize << log).map(|_| Fq::random(&mut rng)).collect();
         let poly = EvaluationDomain::<Fq>::new(1, log).coeff_from_vec(coeffs.clone());
@@ -85,13 +111,23 @@ fn commitments_equal_blst_on_every_path() {
             blst_commit_coeffs(&params, &coeffs, k, domain.get_omega()),
             "commit of 2^{log} coefficients"
         );
-        assert_eq!(gpu_msms() - before, 1, "commit of 2^{log} coefficients on the GPU");
+        assert_eq!(
+            gpu_msms() - before,
+            1,
+            "commit of 2^{log} coefficients on the GPU"
+        );
     }
 
     // Below the MSM crossover: Auto mode commits on the CPU, and a batch takes
     // no batch path; forced GPU mode commits every MSM on the GPU.
     let log = midnight_bls12_381_cuda::min_gpu_size().trailing_zeros() - 1;
-    let routed = |msms: u64| if device_type() == DeviceType::Gpu { msms } else { 0 };
+    let routed = |msms: u64| {
+        if device_type() == DeviceType::Gpu {
+            msms
+        } else {
+            0
+        }
+    };
     let small_domain = EvaluationDomain::<Fq>::new(1, log);
     let mut random = || (0..1usize << log).map(|_| Fq::random(&mut rng)).collect::<Vec<Fq>>();
     let coeffs = random();
@@ -101,18 +137,41 @@ fn commitments_equal_blst_on_every_path() {
         blst_commit_coeffs(&params, &coeffs, k, domain.get_omega()),
         "commit of 2^{log} coefficients"
     );
-    assert_eq!(gpu_msms() - before, routed(1), "commit of 2^{log} coefficients");
+    assert_eq!(
+        gpu_msms() - before,
+        routed(1),
+        "commit of 2^{log} coefficients"
+    );
     let small: Vec<Polynomial<Fq, LagrangeCoeff>> =
         (0..BATCH).map(|_| small_domain.lagrange_from_vec(random())).collect();
     let want: Vec<G1Projective> = small.iter().map(|p| blst_commit_lagrange(&params, p)).collect();
     let before = gpu_msms();
-    assert_eq!(KZGCommitmentScheme::<Bls12>::commit_lagrange(&params, &small[0]), want[0]);
-    assert_eq!(gpu_msms() - before, routed(1), "commit_lagrange of 2^{log} values");
+    assert_eq!(
+        KZGCommitmentScheme::<Bls12>::commit_lagrange(&params, &small[0]),
+        want[0]
+    );
+    assert_eq!(
+        gpu_msms() - before,
+        routed(1),
+        "commit_lagrange of 2^{log} values"
+    );
     let refs: Vec<&Polynomial<Fq, LagrangeCoeff>> = small.iter().collect();
     let before = gpu_msms();
-    assert_eq!(params.commit_lagrange_batch(&refs), want, "a batch of 2^{log} values each");
-    assert_eq!(gpu_msms() - before, routed(BATCH as u64), "a batch of 2^{log} values each");
-    assert_eq!(gpu_fallback_count(), fallbacks, "GPU work fell back to the CPU");
+    assert_eq!(
+        params.commit_lagrange_batch(&refs),
+        want,
+        "a batch of 2^{log} values each"
+    );
+    assert_eq!(
+        gpu_msms() - before,
+        routed(BATCH as u64),
+        "a batch of 2^{log} values each"
+    );
+    assert_eq!(
+        gpu_fallback_count(),
+        fallbacks,
+        "GPU work fell back to the CPU"
+    );
 }
 
 /// Downsizing parameters re-derives the Lagrange bases for the smaller domain
@@ -126,13 +185,20 @@ fn a_commitment_after_downsizing_uses_the_smaller_domain() {
     let smaller = ParamsKZG::<Bls12>::unsafe_setup(k - 1, ChaCha8Rng::seed_from_u64(12));
     let mut rng = ChaCha8Rng::seed_from_u64(13);
     let mut random = |log: u32| {
-        EvaluationDomain::<Fq>::new(1, log).lagrange_from_vec((0..1usize << log).map(|_| Fq::random(&mut rng)).collect())
+        EvaluationDomain::<Fq>::new(1, log)
+            .lagrange_from_vec((0..1usize << log).map(|_| Fq::random(&mut rng)).collect())
     };
     // The larger domain's bases go to the device with this commitment.
     let large = random(k);
-    assert_eq!(KZGCommitmentScheme::<Bls12>::commit_lagrange(&params, &large), blst_commit_lagrange(&params, &large));
+    assert_eq!(
+        KZGCommitmentScheme::<Bls12>::commit_lagrange(&params, &large),
+        blst_commit_lagrange(&params, &large)
+    );
     params.downsize(k - 1);
-    assert!(params.g_lagrange() == smaller.g_lagrange(), "the downsized Lagrange bases");
+    assert!(
+        params.g_lagrange() == smaller.g_lagrange(),
+        "the downsized Lagrange bases"
+    );
     let poly = random(k - 1);
     let before = gpu_msms();
     assert_eq!(
@@ -140,5 +206,9 @@ fn a_commitment_after_downsizing_uses_the_smaller_domain() {
         blst_commit_lagrange(&smaller, &poly),
         "a commitment after downsizing"
     );
-    assert_eq!(gpu_msms() - before, 1, "a commitment after downsizing on the GPU");
+    assert_eq!(
+        gpu_msms() - before,
+        1,
+        "a commitment after downsizing on the GPU"
+    );
 }
