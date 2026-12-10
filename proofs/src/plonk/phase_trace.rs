@@ -15,9 +15,9 @@
 //! compressing the expressions, sorting / filling and the two commitments;
 //! `h_*` split the quotient computation into
 //! the extended-domain cosets and the gate, permutation, lookup and trash
-//! evaluations. GPU work inside a phase (MSM, NTT) is included in that phase: the
-//! split shows where a proof's time goes, CPU and GPU together. The timer is
-//! thread-local, so proofs on parallel threads (the proof server's workers)
+//! evaluations. GPU work inside a phase (MSM, NTT) is included in that phase:
+//! the split shows where a proof's time goes, CPU and GPU together. The timer
+//! is thread-local, so proofs on parallel threads (the proof server's workers)
 //! each report their own phases. Without the feature every function is an
 //! empty `#[inline(always)]` body.
 
@@ -76,11 +76,8 @@ mod imp {
     fn take_line(k: u32) -> Option<String> {
         TIMER.with(|t| t.borrow_mut().take()).map(|timer| {
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
-            let phases: Vec<String> = timer
-                .phases
-                .iter()
-                .map(|(name, d)| format!("{name}={:.1}ms", ms(*d)))
-                .collect();
+            let phases: Vec<String> =
+                timer.phases.iter().map(|(name, d)| format!("{name}={:.1}ms", ms(*d))).collect();
             format!(
                 "[PHASES] k={k} total={:.1}ms {}",
                 ms(timer.last - timer.start),
@@ -99,8 +96,8 @@ mod imp {
         }
 
         /// A phase is the time since the previous mark, a phase marked twice
-        /// sums its intervals under its first position, and the phases add up to
-        /// the total (sleeps bound each interval from below).
+        /// sums its intervals under its first position, and the phases add up
+        /// to the total (sleeps bound each interval from below).
         #[test]
         fn phases_add_up_to_the_total() {
             let nap = || std::thread::sleep(Duration::from_millis(20));
@@ -113,7 +110,8 @@ mod imp {
             mark("a");
             let line = take_line(7).expect("a timed proof");
             assert!(line.starts_with("[PHASES] k=7 total="), "{line}");
-            let names: Vec<&str> = line.split(' ').skip(3).map(|f| f.split('=').next().unwrap()).collect();
+            let names: Vec<&str> =
+                line.split(' ').skip(3).map(|f| f.split('=').next().unwrap()).collect();
             assert_eq!(names, ["a", "b"], "{line}");
             let (a, b, total) = (ms(&line, "a"), ms(&line, "b"), ms(&line, "total"));
             assert!(a >= 40.0 && b >= 20.0, "{line}");

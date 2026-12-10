@@ -217,16 +217,19 @@ where
     #[cfg(feature = "gpu")]
     let lookups: Vec<Vec<lookup::prover::Committed<F>>> = {
         // Collect all product polynomials for batch committing
-        let all_polys: Vec<&Polynomial<F, LagrangeCoeff>> = lookup_products.iter()
+        let all_polys: Vec<&Polynomial<F, LagrangeCoeff>> = lookup_products
+            .iter()
             .flat_map(|products| products.iter().map(|p| &p.product_poly_lagrange))
             .collect();
-        
+
         let all_commitments = CS::commit_lagrange_batch(params, &all_polys);
         // Distribute commitments back and finalize
         let mut commitment_iter = all_commitments.into_iter();
-        lookup_products.into_iter()
+        lookup_products
+            .into_iter()
             .map(|products| {
-                products.into_iter()
+                products
+                    .into_iter()
                     .map(|product| {
                         let commitment = commitment_iter.next().unwrap();
                         product.finalize::<CS, T>(pk, commitment, transcript)
@@ -235,11 +238,13 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?
     };
-    
+
     #[cfg(not(feature = "gpu"))]
-    let lookups: Vec<Vec<lookup::prover::Committed<F>>> = lookup_products.into_iter()
+    let lookups: Vec<Vec<lookup::prover::Committed<F>>> = lookup_products
+        .into_iter()
         .map(|products| {
-            products.into_iter()
+            products
+                .into_iter()
                 .map(|product| {
                     let commitment = CS::commit_lagrange(params, &product.product_poly_lagrange);
                     product.finalize::<CS, T>(pk, commitment, transcript)
@@ -283,16 +288,19 @@ where
     #[cfg(feature = "gpu")]
     let trashcans: Vec<Vec<trash::prover::Committed<F>>> = {
         // Collect all trash polynomials for batch committing
-        let all_polys: Vec<&Polynomial<F, LagrangeCoeff>> = trash_computed.iter()
+        let all_polys: Vec<&Polynomial<F, LagrangeCoeff>> = trash_computed
+            .iter()
             .flat_map(|trashes| trashes.iter().map(|t| &t.trash_poly_lagrange))
             .collect();
-        
+
         let all_commitments = CS::commit_lagrange_batch(params, &all_polys);
         // Distribute commitments back and finalize
         let mut commitment_iter = all_commitments.into_iter();
-        trash_computed.into_iter()
+        trash_computed
+            .into_iter()
             .map(|trashes| {
-                trashes.into_iter()
+                trashes
+                    .into_iter()
                     .map(|trash| {
                         let commitment = commitment_iter.next().unwrap();
                         trash.finalize::<CS, T>(domain, commitment, transcript)
@@ -301,11 +309,13 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?
     };
-    
+
     #[cfg(not(feature = "gpu"))]
-    let trashcans: Vec<Vec<trash::prover::Committed<F>>> = trash_computed.into_iter()
+    let trashcans: Vec<Vec<trash::prover::Committed<F>>> = trash_computed
+        .into_iter()
         .map(|trashes| {
-            trashes.into_iter()
+            trashes
+                .into_iter()
                 .map(|trash| {
                     let commitment = CS::commit_lagrange(params, &trash.trash_poly_lagrange);
                     trash.finalize::<CS, T>(domain, commitment, transcript)

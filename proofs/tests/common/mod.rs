@@ -69,15 +69,16 @@ pub fn tamper_first_commitment(proof: &[u8]) -> Vec<u8> {
     let mut repr = <G1Affine as GroupEncoding>::Repr::default();
     let len = repr.as_ref().len();
     repr.as_mut().copy_from_slice(&proof[..len]);
-    let point: G1Affine =
-        Option::from(G1Affine::from_bytes(&repr)).expect("the proof does not start with a G1 point");
+    let point: G1Affine = Option::from(G1Affine::from_bytes(&repr))
+        .expect("the proof does not start with a G1 point");
     let moved = (G1Projective::from(point) + G1Projective::generator()).to_affine();
     let mut tampered = proof.to_vec();
     tampered[..len].copy_from_slice(moved.to_bytes().as_ref());
     tampered
 }
 
-/// The 2^k-th root of unity in midnight-curves' convention (`EvaluationDomain`'s).
+/// The 2^k-th root of unity in midnight-curves' convention
+/// (`EvaluationDomain`'s).
 pub fn omega_for(k: u32) -> Fq {
     use ff::{Field, PrimeField};
     let mut omega = Fq::ROOT_OF_UNITY;
@@ -97,7 +98,12 @@ pub fn blst_commit_lagrange(params: &ParamsKZG<Bls12>, values: &[Fq]) -> G1Proje
 /// degree below 2^k: its values on the domain of 2^k points (root `omega`),
 /// from the curves crate's CPU FFT, over the Lagrange bases. KZG commits such
 /// a polynomial to p(s)G either way.
-pub fn blst_commit_coeffs(params: &ParamsKZG<Bls12>, coeffs: &[Fq], k: u32, omega: Fq) -> G1Projective {
+pub fn blst_commit_coeffs(
+    params: &ParamsKZG<Bls12>,
+    coeffs: &[Fq],
+    k: u32,
+    omega: Fq,
+) -> G1Projective {
     let mut values = coeffs.to_vec();
     values.resize(1 << k, Fq::from(0));
     midnight_curves::fft::best_fft(&mut values, omega, k);
@@ -109,8 +115,10 @@ pub use gpu::*;
 
 #[cfg(feature = "gpu")]
 mod gpu {
-    use std::io::Write;
-    use std::sync::{Mutex, MutexGuard};
+    use std::{
+        io::Write,
+        sync::{Mutex, MutexGuard},
+    };
 
     use midnight_bls12_381_cuda::config::{gpu_fallback_count, gpu_strict};
     use midnight_proofs::gpu_accel::backend::{
@@ -120,13 +128,14 @@ mod gpu {
 
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// Taken first by every GPU test. `None` means skip: there is no GPU backend
-    /// and `MIDNIGHT_GPU_STRICT=1` is not set (under strict mode, how every gate
-    /// runs, a missing GPU fails the test). The skip is written straight to stderr,
-    /// past the harness's output capture, so a run that skipped says so.
-    /// Otherwise a guard that keeps the binary's other GPU tests out of this one,
-    /// with the lazy calibration resolved (on a cold cache it measures, which would
-    /// move the counters inside a window).
+    /// Taken first by every GPU test. `None` means skip: there is no GPU
+    /// backend and `MIDNIGHT_GPU_STRICT=1` is not set (under strict mode,
+    /// how every gate runs, a missing GPU fails the test). The skip is
+    /// written straight to stderr, past the harness's output capture, so a
+    /// run that skipped says so. Otherwise a guard that keeps the binary's
+    /// other GPU tests out of this one, with the lazy calibration resolved
+    /// (on a cold cache it measures, which would move the counters inside a
+    /// window).
     pub fn gpu_test() -> Option<MutexGuard<'static, ()>> {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let test = std::thread::current().name().unwrap_or("a GPU test").to_owned();
@@ -145,31 +154,38 @@ mod gpu {
         Some(guard)
     }
 
-    /// The log2 size, at least `k`, from which the routing sends an NTT to the GPU
-    /// in Auto mode as well as in forced GPU mode.
+    /// The log2 size, at least `k`, from which the routing sends an NTT to the
+    /// GPU in Auto mode as well as in forced GPU mode.
     pub fn gpu_ntt_k(k: u32) -> u32 {
         k.max(midnight_bls12_381_cuda::min_ntt_gpu_size().trailing_zeros())
     }
 
-    /// The log2 size, at least `k`, from which the routing sends an MSM to the GPU
-    /// in Auto mode as well as in forced GPU mode.
+    /// The log2 size, at least `k`, from which the routing sends an MSM to the
+    /// GPU in Auto mode as well as in forced GPU mode.
     pub fn gpu_msm_k(k: u32) -> u32 {
         k.max(midnight_bls12_381_cuda::min_gpu_size().trailing_zeros())
     }
 
     /// Runs `f`, which must do its work on the GPU through this fork's backend
-    /// line: at least one launch of each kind in `kinds`, and no GPU->CPU fallback
-    /// anywhere in the process (fatal under strict mode; this catches one without
-    /// it). Call it under `gpu_test()`'s guard.
+    /// line: at least one launch of each kind in `kinds`, and no GPU->CPU
+    /// fallback anywhere in the process (fatal under strict mode; this
+    /// catches one without it). Call it under `gpu_test()`'s guard.
     pub fn expect_gpu_ops<T>(kinds: &[OpKind], f: impl FnOnce() -> T) -> T {
         let line = backend::line_id();
         let launches = || kinds.iter().map(|&kind| gpu_op_count(line, kind)).collect::<Vec<_>>();
         let (before, fallbacks) = (launches(), gpu_fallback_count());
         let out = f();
         for ((kind, before), after) in kinds.iter().zip(before).zip(launches()) {
-            assert!(after > before, "no GPU {kind:?} launched on backend line {line}");
+            assert!(
+                after > before,
+                "no GPU {kind:?} launched on backend line {line}"
+            );
         }
-        assert_eq!(gpu_fallback_count(), fallbacks, "GPU work fell back to the CPU");
+        assert_eq!(
+            gpu_fallback_count(),
+            fallbacks,
+            "GPU work fell back to the CPU"
+        );
         out
     }
 }

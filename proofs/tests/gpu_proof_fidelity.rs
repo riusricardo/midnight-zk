@@ -1,56 +1,63 @@
-//! GPU proof fidelity: a GPU-built prover must produce the same proof BYTES as the CPU
-//! prover, not merely a proof that verifies.
+//! GPU proof fidelity: a GPU-built prover must produce the same proof BYTES as
+//! the CPU prover, not merely a proof that verifies.
 //!
-//! The GPU delta reorders work in the prover: lookup products, permutation products and
-//! trashcans are computed first and then batch-committed (`commit_lagrange_batch`), and
-//! only afterwards written to the transcript. That is correct only if every random draw
-//! and every transcript write still happens in the upstream order and every commitment
-//! is the same group element. `gpu_correctness` checks that GPU proofs verify; this test
-//! checks they are identical to CPU proofs, on a circuit that exercises every batched
-//! path at GPU sizes:
-//!   * two circuit instances in one proof (cross-circuit flattening of the batches);
+//! The GPU delta reorders work in the prover: lookup products, permutation
+//! products and trashcans are computed first and then batch-committed
+//! (`commit_lagrange_batch`), and only afterwards written to the transcript.
+//! That is correct only if every random draw and every transcript write still
+//! happens in the upstream order and every commitment is the same group
+//! element. `gpu_correctness` checks that GPU proofs verify; this test
+//! checks they are identical to CPU proofs, on a circuit that exercises every
+//! batched path at GPU sizes:
+//!   * two circuit instances in one proof (cross-circuit flattening of the
+//!     batches);
 //!   * two lookups per circuit (lookup-product batch of 4);
-//!   * copy constraints over 5 equality columns, incl. both instance columns
-//!     (2 permutation product polynomials per circuit);
+//!   * copy constraints over 5 equality columns, incl. both instance columns (2
+//!     permutation product polynomials per circuit);
 //!   * two additive-selector gates (2 trashcans per circuit, trash batch of 4);
 //!   * a second advice phase with 2 columns that depend on a challenge;
 //!   * committed instance columns;
 //!   * k = 14 (above the 2^13 GPU MSM threshold).
 //!
-//! Both instance columns are committed: with several circuits per proof, midnight-proofs
-//! 0.8.2 absorbs committed and plain instances in a different order in the prover
-//! (per circuit) and the verifier (all commitments first), so a proof mixing the two
-//! kinds does not verify. That is upstream behaviour, unrelated to the GPU.
+//! Both instance columns are committed: with several circuits per proof,
+//! midnight-proofs 0.8.2 absorbs committed and plain instances in a different
+//! order in the prover (per circuit) and the verifier (all commitments first),
+//! so a proof mixing the two kinds does not verify. That is upstream behaviour,
+//! unrelated to the GPU.
 //!
-//! The prover rng is a seeded ChaCha and the lookups leave a single leftover table value
-//! (see `row_values`), so a proof is a deterministic function of the code path. Every
-//! run, on any device and with or without `gpu`, asserts that the proof's blake2b-128 is
-//! `EXPECTED_DIGEST`:
-//! the bytes upstream's CPU prover (midnight-proofs 0.8.2) emits for this circuit and
-//! these seeds. The bytes also depend on the versions of the dependencies (this workspace
-//! does not pin them in git): after a dependency update, or if an upstream prover change
-//! legitimately changes them, check that pristine upstream 0.8.2 built with the same
-//! `Cargo.lock` prints the same value (this file runs there as it is), then regenerate
-//! the constant from a build without `gpu` (or a `MIDNIGHT_DEVICE=cpu` run), which prints
+//! The prover rng is a seeded ChaCha and the lookups leave a single leftover
+//! table value (see `row_values`), so a proof is a deterministic function of
+//! the code path. Every run, on any device and with or without `gpu`, asserts
+//! that the proof's blake2b-128 is `EXPECTED_DIGEST`:
+//! the bytes upstream's CPU prover (midnight-proofs 0.8.2) emits for this
+//! circuit and these seeds. The bytes also depend on the versions of the
+//! dependencies (this workspace does not pin them in git): after a dependency
+//! update, or if an upstream prover change legitimately changes them, check
+//! that pristine upstream 0.8.2 built with the same `Cargo.lock` prints the
+//! same value (this file runs there as it is), then regenerate the constant
+//! from a build without `gpu` (or a `MIDNIGHT_DEVICE=cpu` run), which prints
 //! it.
 //!
-//! To locate a difference, compare CPU and GPU byte by byte across two processes (the
-//! device is fixed per process: `MIDNIGHT_DEVICE` is read once):
+//! To locate a difference, compare CPU and GPU byte by byte across two
+//! processes (the device is fixed per process: `MIDNIGHT_DEVICE` is read once):
 //!
 //!   MIDNIGHT_DEVICE=cpu FIDELITY_DUMP=/tmp/cpu.bin \
-//!     cargo test --release --features gpu --test gpu_proof_fidelity -- --nocapture
-//!   MIDNIGHT_DEVICE=gpu MIDNIGHT_GPU_STRICT=1 FIDELITY_EXPECT=/tmp/cpu.bin \
-//!     cargo test --release --features gpu --test gpu_proof_fidelity -- --nocapture
+//!     cargo test --release --features gpu --test gpu_proof_fidelity --
+//! --nocapture   MIDNIGHT_DEVICE=gpu MIDNIGHT_GPU_STRICT=1
+//! FIDELITY_EXPECT=/tmp/cpu.bin \     cargo test --release --features gpu
+//! --test gpu_proof_fidelity -- --nocapture
 //!
-//! `FIDELITY_DUMP` writes the proof bytes; `FIDELITY_EXPECT` asserts byte equality with a
-//! previous dump. The proof is always verified with an explicit CPU (BLST) pairing check.
-//! Byte equality also covers the verifying key: the transcript starts with the vk hash,
-//! so different fixed commitments would change every challenge.
+//! `FIDELITY_DUMP` writes the proof bytes; `FIDELITY_EXPECT` asserts byte
+//! equality with a previous dump. The proof is always verified with an explicit
+//! CPU (BLST) pairing check. Byte equality also covers the verifying key: the
+//! transcript starts with the vk hash, so different fixed commitments would
+//! change every challenge.
 //!
-//! Under `MIDNIGHT_GPU_STRICT=1` (how every gate runs) with the GPU in use, the proof
-//! must also have run on it: this fork's backend line launched MSMs and NTTs and nothing
-//! fell back (op counters). Without strict mode the bytes are checked whichever device
-//! ran, so a GPU that fails falls back to the CPU and the CPU's bytes are checked.
+//! Under `MIDNIGHT_GPU_STRICT=1` (how every gate runs) with the GPU in use, the
+//! proof must also have run on it: this fork's backend line launched MSMs and
+//! NTTs and nothing fell back (op counters). Without strict mode the bytes are
+//! checked whichever device ran, so a GPU that fails falls back to the CPU and
+//! the CPU's bytes are checked.
 
 #![cfg(feature = "committed-instances")]
 
@@ -83,8 +90,9 @@ const ROWS: usize = 1 << (K - 1);
 /// Lookup table: 0..TABLE_SIZE.
 const TABLE_SIZE: u64 = 256;
 
-/// blake2b-128 of the proof as upstream's CPU prover emits it (see the module docs).
-/// `truncated-challenges` changes every challenge, so it does not apply to it.
+/// blake2b-128 of the proof as upstream's CPU prover emits it (see the module
+/// docs). `truncated-challenges` changes every challenge, so it does not apply
+/// to it.
 #[cfg(not(feature = "truncated-challenges"))]
 const EXPECTED_DIGEST: &str = "36bb0fcf18a23ef26c73e47141635f2d";
 
@@ -111,12 +119,12 @@ const FIRST_COPY_ROW: usize = 2 * TABLE_SIZE as usize;
 
 /// Row values of the circuit with the given seed: (a, b, c).
 ///
-/// Rows `0..TABLE_SIZE` take every table value in both `a` and `b` (7 and 13 are odd),
-/// so each lookup leaves only zeros over in the table. That keeps the proof
-/// reproducible: the lookup prover fills repeated rows from a `HashMap` of leftover
-/// table values, and with two or more distinct leftovers its per-process random
-/// iteration order changes the permuted table column, and so the proof bytes, from one
-/// run to the next (CPU or GPU alike).
+/// Rows `0..TABLE_SIZE` take every table value in both `a` and `b` (7 and 13
+/// are odd), so each lookup leaves only zeros over in the table. That keeps the
+/// proof reproducible: the lookup prover fills repeated rows from a `HashMap`
+/// of leftover table values, and with two or more distinct leftovers its
+/// per-process random iteration order changes the permuted table column, and so
+/// the proof bytes, from one run to the next (CPU or GPU alike).
 fn row_values(seed: u64) -> Vec<(u64, u64, u64)> {
     let mut rows: Vec<(u64, u64, u64)> = Vec::with_capacity(ROWS);
     for i in 0..ROWS {
@@ -328,8 +336,10 @@ fn gpu_proof_bytes_match_cpu() {
     let device = std::env::var("MIDNIGHT_DEVICE").unwrap_or_else(|_| "auto".into());
     #[cfg(feature = "gpu")]
     let (gpu_msm, on_gpu) = {
-        use midnight_bls12_381_cuda::config::{device_type, gpu_strict, DeviceType};
-        use midnight_bls12_381_cuda::{min_gpu_size, min_ntt_gpu_size};
+        use midnight_bls12_381_cuda::{
+            config::{device_type, gpu_strict, DeviceType},
+            min_gpu_size, min_ntt_gpu_size,
+        };
         let mode = device_type();
         let gpu_msm = midnight_bls12_381_cuda::should_use_gpu(1 << K);
         if mode == DeviceType::Gpu {
@@ -344,8 +354,9 @@ fn gpu_proof_bytes_match_cpu() {
                 "MIDNIGHT_DEVICE=cpu must keep every MSM on the CPU"
             );
         }
-        // Under strict mode the proof must run on the GPU: in forced GPU mode always, in
-        // Auto mode when K reaches both crossovers (the routing rule, written out).
+        // Under strict mode the proof must run on the GPU: in forced GPU mode always,
+        // in Auto mode when K reaches both crossovers (the routing rule,
+        // written out).
         let routed = mode == DeviceType::Gpu
             || (mode == DeviceType::Auto
                 && (1usize << K) >= min_gpu_size().max(min_ntt_gpu_size()));
@@ -404,8 +415,8 @@ fn gpu_proof_bytes_match_cpu() {
         digest.to_hex(),
     );
 
-    // Instance commitments: CPU (BLST) MSM, cross-checked against the prover-side helper
-    // (which runs on the GPU under MIDNIGHT_DEVICE=gpu).
+    // Instance commitments: CPU (BLST) MSM, cross-checked against the prover-side
+    // helper (which runs on the GPU under MIDNIGHT_DEVICE=gpu).
     let committed: Vec<Vec<G1Projective>> = instances
         .iter()
         .map(|columns| {
@@ -429,8 +440,13 @@ fn gpu_proof_bytes_match_cpu() {
         prepare::<_, Scheme, _>(pk.get_vk(), &committed, &no_plain_instances, &mut vt)
     };
 
-    // The pairing check with BLST alone, and the verifier's own (its MSMs routed by size).
-    assert_eq!(common::Verdict::of(&params, prepared(&proof)), common::Verdict::Accepted, "the proof");
+    // The pairing check with BLST alone, and the verifier's own (its MSMs routed by
+    // size).
+    assert_eq!(
+        common::Verdict::of(&params, prepared(&proof)),
+        common::Verdict::Accepted,
+        "the proof"
+    );
     assert!(
         prepared(&proof).expect("prepare").verify(&params.verifier_params()).is_ok(),
         "proof failed verification"
@@ -470,8 +486,9 @@ fn gpu_proof_bytes_match_cpu() {
          EXPECTED_DIGEST"
     );
 
-    // A forced-GPU run must really have run on the GPU. (Under MIDNIGHT_GPU_STRICT a
-    // fallback already panicked; without it, the bytes above must still match.)
+    // A forced-GPU run must really have run on the GPU. (Under MIDNIGHT_GPU_STRICT
+    // a fallback already panicked; without it, the bytes above must still
+    // match.)
     #[cfg(feature = "gpu")]
     if midnight_bls12_381_cuda::config::device_type()
         == midnight_bls12_381_cuda::config::DeviceType::Gpu

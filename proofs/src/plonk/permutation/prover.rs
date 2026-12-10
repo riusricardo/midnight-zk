@@ -70,7 +70,7 @@ impl Argument {
         let mut last_z = F::ONE;
 
         let mut sets = vec![];
-        
+
         // Collect all z polynomials in Lagrange form for batch committing
         let mut z_polys_lagrange: Vec<Polynomial<F, LagrangeCoeff>> = vec![];
 
@@ -165,11 +165,10 @@ impl Argument {
             let poly_refs: Vec<_> = z_polys_lagrange.iter().collect();
             CS::commit_lagrange_batch(params, &poly_refs)
         };
-        
+
         #[cfg(not(feature = "gpu"))]
-        let commitments: Vec<_> = z_polys_lagrange.iter()
-            .map(|z| CS::commit_lagrange(params, z))
-            .collect();
+        let commitments: Vec<_> =
+            z_polys_lagrange.iter().map(|z| CS::commit_lagrange(params, z)).collect();
 
         // Write all commitments to transcript and build the sets
         for (z, commitment) in z_polys_lagrange.into_iter().zip(commitments.into_iter()) {

@@ -7,7 +7,8 @@
 //! GPU-aware FFT operations
 //!
 //! This module provides FFT operations that automatically use GPU acceleration
-//! when available for supported field types (specifically BLS12-381 scalar `Fq`).
+//! when available for supported field types (specifically BLS12-381 scalar
+//! `Fq`).
 //!
 //! # Architecture
 //!
@@ -54,14 +55,14 @@ pub fn best_fft<F: PrimeField + 'static>(a: &mut [F], omega: F, log_n: u32) {
             },
             |data| midnight_curves::fft::best_fft(data, omega, log_n),
         );
-        
+
         if used_gpu {
             #[cfg(feature = "trace-fft")]
             tracing::debug!("GPU forward FFT completed for size 2^{}", log_n);
             return;
         }
     }
-    
+
     // CPU fallback (or non-GPU build)
     #[cfg(not(feature = "gpu"))]
     midnight_curves::fft::best_fft(a, omega, log_n);
@@ -69,7 +70,8 @@ pub fn best_fft<F: PrimeField + 'static>(a: &mut [F], omega: F, log_n: u32) {
 
 /// Perform inverse FFT (evaluations -> coefficients)
 ///
-/// This performs the FFT with omega_inv and then multiplies by the divisor (1/n).
+/// This performs the FFT with omega_inv and then multiplies by the divisor
+/// (1/n).
 ///
 /// # Arguments
 /// * `a` - Input/output slice (modified in-place)
@@ -99,19 +101,19 @@ pub fn ifft<F: PrimeField + 'static>(a: &mut [F], omega_inv: F, log_n: u32, divi
                 });
             },
         );
-        
+
         if used_gpu {
             #[cfg(feature = "trace-fft")]
             tracing::debug!("GPU inverse FFT completed for size 2^{}", log_n);
             return;
         }
     }
-    
+
     // CPU fallback (or non-GPU build)
     #[cfg(not(feature = "gpu"))]
     {
         midnight_curves::fft::best_fft(a, omega_inv, log_n);
-        
+
         // Apply divisor
         use super::arithmetic::parallelize;
         parallelize(a, |chunk, _| {

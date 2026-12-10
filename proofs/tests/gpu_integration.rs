@@ -8,13 +8,13 @@
 mod common;
 
 use common::{expect_gpu_ops, gpu_ntt_k, gpu_test, omega_for};
+use ff::Field;
+use group::{prime::PrimeCurveAffine, Curve, Group};
+use midnight_curves::{Fq as Scalar, G1Affine, G1Projective};
 use midnight_proofs::gpu_accel::{
     backend::{self, diag::OpKind},
     GpuMsmContext,
 };
-use midnight_curves::{Fq as Scalar, G1Affine, G1Projective};
-use ff::Field;
-use group::{Curve, Group, prime::PrimeCurveAffine};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -47,9 +47,8 @@ fn test_msm_with_size(size: usize) {
 
     // Generate random scalars and points
     let scalars: Vec<Scalar> = (0..size).map(|_| Scalar::random(&mut rng)).collect();
-    let points: Vec<G1Affine> = (0..size)
-        .map(|_| G1Projective::random(&mut rng).to_affine())
-        .collect();
+    let points: Vec<G1Affine> =
+        (0..size).map(|_| G1Projective::random(&mut rng).to_affine()).collect();
 
     // Create GPU MSM context
     let ctx = GpuMsmContext::new().expect("Failed to create MSM context");
@@ -57,7 +56,8 @@ fn test_msm_with_size(size: usize) {
     // Execute MSM. The launch is counted on this fork's backend line, so a fork
     // wired to the other line's counters is caught at runtime as well as at
     // compile time.
-    let result = expect_gpu_ops(&[OpKind::Msm], || ctx.msm(&scalars, &points)).expect("MSM should succeed");
+    let result =
+        expect_gpu_ops(&[OpKind::Msm], || ctx.msm(&scalars, &points)).expect("MSM should succeed");
 
     // Verify against CPU reference
     let points_proj: Vec<G1Projective> = points.iter().map(|p| G1Projective::from(*p)).collect();
@@ -76,9 +76,14 @@ fn test_gpu_ntt_counted_on_this_forks_line() {
     let mut data: Vec<Scalar> = (0..n).map(|i| Scalar::from(i as u64 + 1)).collect();
     let mut want = data.clone();
     midnight_curves::fft::best_fft(&mut want, omega_for(k), k);
-    expect_gpu_ops(&[OpKind::Ntt], || backend::ntt::forward_ntt_inplace_auto(&mut data))
-        .expect("NTT should succeed");
-    assert!(data == want, "the NTT of 2^{k} elements differs from best_fft");
+    expect_gpu_ops(&[OpKind::Ntt], || {
+        backend::ntt::forward_ntt_inplace_auto(&mut data)
+    })
+    .expect("NTT should succeed");
+    assert!(
+        data == want,
+        "the NTT of 2^{k} elements differs from best_fft"
+    );
 }
 
 /// The start-up entry (`init_gpu_backend`, which the ledger calls before a
@@ -103,7 +108,8 @@ fn test_gpu_msm_simple_identity() {
     let ctx = GpuMsmContext::new().expect("Failed to create MSM context");
 
     // This computes sum of n generators = n * G
-    let result = expect_gpu_ops(&[OpKind::Msm], || ctx.msm(&scalars, &points)).expect("MSM should succeed");
+    let result =
+        expect_gpu_ops(&[OpKind::Msm], || ctx.msm(&scalars, &points)).expect("MSM should succeed");
 
     // Expected: n * G
     let expected = G1Projective::from(generator) * Scalar::from(n as u64);

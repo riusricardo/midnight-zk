@@ -6,10 +6,9 @@ use std::marker::PhantomData;
 use ff::WithSmallOrderMulGroup;
 use group::ff::{BatchInvert, Field};
 
+use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
 // Use GPU-aware FFT when available, falls back to CPU automatically
 use crate::utils::fft::best_fft;
-
-use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
 use crate::utils::{arithmetic::parallelize, rational::Rational};
 
 /// This structure contains precomputed constants and other details needed for
@@ -372,10 +371,11 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         // NTTDir::kInverse) on the GPU and `best_fft(omega_inv)` + divisor on the CPU.
         //
         // The previous body called `best_fft(a, omega_inv, log_n)` directly. On the GPU
-        // path `best_fft` discards `omega_inv` and runs a FORWARD NTT, so `ifft` returned
-        // `(1/n)*DFT` instead of the inverse for any domain >= 4096 (K>=12) -> invalid
-        // proofs. The dispatcher applies the 1/n scaling exactly once per branch (the GPU
-        // inverse already scales by 1/n), so we must NOT re-apply `divisor` here (fix R3).
+        // path `best_fft` discards `omega_inv` and runs a FORWARD NTT, so `ifft`
+        // returned `(1/n)*DFT` instead of the inverse for any domain >= 4096
+        // (K>=12) -> invalid proofs. The dispatcher applies the 1/n scaling
+        // exactly once per branch (the GPU inverse already scales by 1/n), so
+        // we must NOT re-apply `divisor` here (fix R3).
         crate::utils::fft::ifft(a, omega_inv, log_n, divisor);
     }
 

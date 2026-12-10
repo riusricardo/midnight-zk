@@ -39,8 +39,8 @@ pub(crate) struct Committed<F: PrimeField> {
     pub(crate) product_poly: Polynomial<F, Coeff>,
 }
 
-/// Intermediate state after computing the product polynomial but before commitment.
-/// This enables batch committing multiple lookup products together.
+/// Intermediate state after computing the product polynomial but before
+/// commitment. This enables batch committing multiple lookup products together.
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct ProductComputed<F: PrimeField> {
@@ -105,7 +105,11 @@ impl<F: WithSmallOrderMulGroup<3> + Ord + Hash> Argument<F> {
         let permuted_input_commitment = CS::commit_lagrange(params, input);
         let permuted_table_commitment = CS::commit_lagrange(params, table);
         crate::plonk::phase_trace::mark("lookup_commit");
-        permuted.write_commitments(permuted_input_commitment, permuted_table_commitment, transcript)
+        permuted.write_commitments(
+            permuted_input_commitment,
+            permuted_table_commitment,
+            transcript,
+        )
     }
 
     /// [`Self::commit_permuted`] up to the commitments: the compressed and
@@ -184,7 +188,10 @@ impl<F: PrimeField> Permuted<F> {
     /// The permuted input and table columns in Lagrange form: what
     /// [`Argument::commit_permuted`] commits to.
     pub(crate) fn permuted_values(&self) -> [&Polynomial<F, LagrangeCoeff>; 2] {
-        [&self.permuted_input_expression, &self.permuted_table_expression]
+        [
+            &self.permuted_input_expression,
+            &self.permuted_table_expression,
+        ]
     }
 
     /// Hashes the commitments to the permuted input and table columns, in
@@ -495,7 +502,10 @@ fn sort_lookup_values<F: Ord + Send + Sync + 'static>(values: &mut Vec<F>) {
     };
     let mut keyed: Vec<([u8; 32], Fq)> = values.par_iter().map(|v| (v.to_bytes_be(), *v)).collect();
     keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    values.par_iter_mut().zip(keyed.into_par_iter()).for_each(|(dst, (_, v))| *dst = v);
+    values
+        .par_iter_mut()
+        .zip(keyed.into_par_iter())
+        .for_each(|(dst, (_, v))| *dst = v);
 }
 
 /// Given a vector of input values A and a vector of table values S,
@@ -604,9 +614,10 @@ mod sort_tests {
 
     use super::sort_lookup_values;
 
-    /// The keyed parallel sort yields exactly the sequence `sort` yields: values
-    /// drawn from a small pool (many duplicates, as in lookup inputs), small
-    /// integers, and values next to the modulus, in random order.
+    /// The keyed parallel sort yields exactly the sequence `sort` yields:
+    /// values drawn from a small pool (many duplicates, as in lookup
+    /// inputs), small integers, and values next to the modulus, in random
+    /// order.
     #[test]
     fn keyed_sort_matches_ord_sort() {
         let pool: Vec<Fq> = (0..257).map(|_| Fq::random(OsRng)).collect();
