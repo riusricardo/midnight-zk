@@ -13,7 +13,9 @@
 
 mod common;
 
-use common::{blst_commit_coeffs, blst_commit_lagrange, expect_gpu_ops, gpu_msm_k, gpu_test, points};
+use common::{
+    blst_commit_coeffs, blst_commit_lagrange, expect_gpu_ops, gpu_msm_k, gpu_test, points,
+};
 use ff::Field;
 use midnight_bls12_381_cuda::config::msm_precompute_factor;
 use midnight_curves::{Bls12, Fq, G1Projective};
@@ -35,7 +37,9 @@ fn commit<B: PolynomialRepresentation>(
     let refs: Vec<&Polynomial<Fq, B>> = polys.iter().collect();
     let labels: Vec<PolynomialLabel> = (0..polys.len()).map(PolynomialLabel::Advice).collect();
     expect_gpu_ops(&[OpKind::Msm], || {
-        points(&KZGCommitmentScheme::<Bls12>::commit_many(params, &refs, &labels))
+        points(&KZGCommitmentScheme::<Bls12>::commit_many(
+            params, &refs, &labels,
+        ))
     })
 }
 
@@ -45,7 +49,11 @@ fn precomputed_bases_commit_as_blst() {
     // test takes the GPU guard only afterwards, and it is this binary's only test).
     unsafe { std::env::set_var("MIDNIGHT_MSM_PRECOMPUTE", "2") };
     let Some(_gpu) = gpu_test() else { return };
-    assert_eq!(msm_precompute_factor(), 2, "the precompute factor must be in effect");
+    assert_eq!(
+        msm_precompute_factor(),
+        2,
+        "the precompute factor must be in effect"
+    );
     let k = gpu_msm_k(12) + 1;
     let mut rng = ChaCha8Rng::seed_from_u64(12);
     let params = ParamsKZG::<Bls12>::unsafe_setup(k, &mut rng);
@@ -65,8 +73,20 @@ fn precomputed_bases_commit_as_blst() {
         .map(|_| domain.lagrange_from_vec((0..1usize << k).map(|_| Fq::random(&mut rng)).collect()))
         .collect();
     let want: Vec<G1Projective> = polys.iter().map(|p| blst_commit_lagrange(&params, p)).collect();
-    assert_eq!(commit(&params, &polys[..1]), want[..1], "one Lagrange commitment over precomputed bases");
-    assert_eq!(commit(&params, &polys), want, "a group over precomputed bases");
+    assert_eq!(
+        commit(&params, &polys[..1]),
+        want[..1],
+        "one Lagrange commitment over precomputed bases"
+    );
+    assert_eq!(
+        commit(&params, &polys),
+        want,
+        "a group over precomputed bases"
+    );
     let deltas: Vec<_> = polys.iter().map(|p| p.to_delta()).collect();
-    assert_eq!(commit(&params, &deltas), want, "a group of delta encodings over precomputed bases");
+    assert_eq!(
+        commit(&params, &deltas),
+        want,
+        "a group of delta encodings over precomputed bases"
+    );
 }

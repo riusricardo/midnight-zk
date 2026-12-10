@@ -227,10 +227,15 @@ mod tests {
         let n = 1usize << k;
         let mut rng = ChaCha8Rng::seed_from_u64(5);
         let params = ParamsKZG::<Bls12>::unsafe_setup(k, &mut rng);
-        let msm = |scalars: &[Fq], bases: &[G1Affine]| G1Affine::multi_exp_affine(bases, scalars).to_affine();
+        let msm = |scalars: &[Fq], bases: &[G1Affine]| {
+            G1Affine::multi_exp_affine(bases, scalars).to_affine()
+        };
         for len in [n, n - 3] {
             let encoded: Vec<Fq> = (0..len).map(|_| Fq::random(&mut rng)).collect();
-            for (decodes, bases) in [(1, &params.g_lagrange_delta), (2, &params.g_lagrange_double_delta)] {
+            for (decodes, bases) in [
+                (1, &params.g_lagrange_delta),
+                (2, &params.g_lagrange_double_delta),
+            ] {
                 let mut decoded = encoded.clone();
                 decoded.resize(n, Fq::ZERO);
                 for _ in 0..decodes {

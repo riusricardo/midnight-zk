@@ -20,17 +20,17 @@ use rayon::iter::{
 
 /// KZG commitment type
 pub mod commitment;
+/// The GPU branch of the commitments
+#[cfg(feature = "gpu")]
+mod gpu;
 /// Multiscalar multiplication engines
 pub mod msm;
 /// KZG commitment scheme
 pub mod params;
-mod utils;
-/// The GPU branch of the commitments
-#[cfg(feature = "gpu")]
-mod gpu;
 /// Sharing a commitment group between the GPU and the CPU
 #[cfg(feature = "gpu")]
 pub(crate) mod split;
+mod utils;
 
 use std::{fmt::Debug, hash::Hash};
 

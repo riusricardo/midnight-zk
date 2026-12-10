@@ -1,13 +1,12 @@
-use std::{fmt::Debug, io};
 #[cfg(feature = "gpu")]
 use std::sync::Arc;
-
-#[cfg(feature = "gpu")]
-use once_cell::sync::OnceCell;
+use std::{fmt::Debug, io};
 
 use ff::{Field, PrimeField};
 use group::{Curve, Group, GroupEncoding, UncompressedEncoding, prime::PrimeCurveAffine};
 use midnight_curves::pairing::{Engine, MultiMillerLoop};
+#[cfg(feature = "gpu")]
+use once_cell::sync::OnceCell;
 use rand_core::RngCore;
 
 #[cfg(feature = "gpu")]
@@ -62,7 +61,10 @@ impl<E: Engine> Debug for ParamsKZG<E> {
             .field("g_len", &self.g.len())
             .field("g_lagrange_len", &self.g_lagrange.len())
             .field("g_lagrange_delta_len", &self.g_lagrange_delta.len())
-            .field("g_lagrange_double_delta_len", &self.g_lagrange_double_delta.len())
+            .field(
+                "g_lagrange_double_delta_len",
+                &self.g_lagrange_double_delta.len(),
+            )
             .field("g2", &self.g2)
             .field("s_g2", &self.s_g2)
             .finish()
