@@ -50,6 +50,15 @@ rustc-hash = "2"
 tabbycat = { version = "0.1", features = ["attributes"], optional = true }
 num-bigint = { workspace = true }
 
+# GPU acceleration via external crate (all GPU code flows through this)
+# ICICLE dependencies come transitively through midnight-bls12-381-cuda
+# The backend repository by git, branch `main`: `version` rejects a stale
+# backend, the line feature selects the typed surface for this fork's
+# midnight-curves (the workspace `[patch.crates-io]` makes them one package).
+# Every fork must name it identically: another ref is another Cargo source,
+# and the backend's `links` key forbids two copies in one graph.
+midnight-bls12-381-cuda = { git = "https://github.com/riusricardo/midnight-bls12-381-cuda", branch = "main", version = "0.3.1", optional = true, features = ["curves-v04"] }
+
 [dev-dependencies]
 assert_matches = "1.5"
 proptest = "1"
@@ -82,6 +91,10 @@ committed-instances = []
 
 # Feature to expose internal prover types and benchmarking utilities.
 bench-internal = ["criterion"]
+
+# GPU acceleration: every GPU item comes from midnight-bls12-381-cuda, through
+# the gpu_accel module
+gpu = ["midnight-bls12-381-cuda/gpu"]
 
 [lib]
 bench = false
