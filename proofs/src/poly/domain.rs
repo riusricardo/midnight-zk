@@ -5,10 +5,10 @@ use std::marker::PhantomData;
 
 use ff::{PrimeField, WithSmallOrderMulGroup};
 use group::ff::{BatchInvert, Field};
-use midnight_curves::fft::{best_fft_with_twiddles, compute_twiddles, fft_coeff_to_extended};
+use midnight_curves::fft::compute_twiddles;
 
 use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
-use crate::utils::{arithmetic::parallelize, rational::Rational};
+use crate::utils::{arithmetic::parallelize, fft, rational::Rational};
 
 /// An [`EvaluationDomain`] with the precomputed twiddle factors of its FFTs.
 /// Only the prover runs FFTs, so a `ProvingKey` holds one.
@@ -282,7 +282,7 @@ impl<F: PrimeField> FftDomain<F> {
     pub fn coeff_to_lagrange(&self, mut a: Polynomial<F, Coeff>) -> Polynomial<F, LagrangeCoeff> {
         assert_eq!(a.values.len(), 1 << self.domain.k);
 
-        best_fft_with_twiddles(&mut a.values, &self.omega, self.domain.k);
+        fft::forward(&mut a.values, &self.omega, self.domain.k);
 
         Polynomial {
             values: a.values,
@@ -305,7 +305,7 @@ impl<F: PrimeField> FftDomain<F> {
 
         self.domain.distribute_powers_zeta(&mut a.values, true);
         a.values.resize(self.domain.extended_len(), F::ZERO);
-        fft_coeff_to_extended(
+        fft::coeff_to_extended(
             &mut a.values,
             &self.extended_omega,
             self.domain.extended_k,
@@ -362,7 +362,7 @@ impl<F: PrimeField> FftDomain<F> {
         a.values.truncate(self.domain.n as usize);
         self.domain.distribute_powers_zeta(&mut a.values, false);
 
-        best_fft_with_twiddles(&mut a.values, &self.omega, self.domain.k);
+        fft::forward(&mut a.values, &self.omega, self.domain.k);
 
         Polynomial {
             values: a.values,
@@ -403,12 +403,7 @@ impl<F: PrimeField> EvaluationDomain<F> {
     /// `into_coset` should be set to `true` when moving into the coset,
     /// and `false` when moving out. This toggles the choice of `zeta`.
     fn ifft(a: &mut [F], twiddles: &[F], log_n: u32, divisor: F) {
-        best_fft_with_twiddles(a, twiddles, log_n);
-        parallelize(a, |a, _| {
-            for a in a {
-                *a *= &divisor;
-            }
-        });
+        fft::inverse(a, twiddles, log_n, divisor);
     }
 
     fn distribute_powers_zeta(&self, a: &mut [F], into_coset: bool) {
