@@ -578,6 +578,21 @@ pub(super) fn compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>
     pk: &ProvingKey<F, PCS>,
     trace: &ProverTrace<'_, F>,
 ) -> Polynomial<F, ExtendedLagrangeCoeff> {
+    // The whole numerator on the GPU when that applies (bit-identical values,
+    // the cosets built on the device); otherwise the CPU path.
+    #[cfg(feature = "gpu")]
+    if let Some(nu) = super::gpu_eval::try_compute_nu_poly(pk, trace) {
+        super::phase_trace::mark("h_eval_gpu");
+        return nu;
+    }
+    compute_nu_poly_cpu(pk, trace)
+}
+
+/// The quotient numerator computed on the CPU (upstream's path).
+pub(super) fn compute_nu_poly_cpu<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
+    pk: &ProvingKey<F, PCS>,
+    trace: &ProverTrace<'_, F>,
+) -> Polynomial<F, ExtendedLagrangeCoeff> {
     let ProverTrace {
         instance_polys,
         phase1_committed,

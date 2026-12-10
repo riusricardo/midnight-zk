@@ -342,6 +342,8 @@ where
         sigmas,
         ev,
         region_starts,
+        #[cfg(feature = "gpu")]
+        gpu_columns: Default::default(),
     })
 }
 

@@ -29,6 +29,8 @@ pub(crate) mod argument;
 mod circuit;
 mod error;
 pub(crate) mod evaluation;
+#[cfg(feature = "gpu")]
+mod gpu_eval;
 mod keygen;
 pub(crate) mod logup;
 pub mod permutation;
@@ -335,6 +337,10 @@ pub struct ProvingKey<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
     /// `FloorPlanner` does not support capture, or the key was deserialized);
     /// in that case the prover falls back to running the shape pass itself.
     pub(crate) region_starts: Option<Vec<crate::circuit::RegionStart>>,
+    /// The extended-domain columns on the device, reused by every proof with
+    /// this key.
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_columns: gpu_eval::KeyColumns,
 }
 
 /// The fixed polynomials of a proving key, derived from `fixed_values`, the
@@ -523,6 +529,8 @@ where
             // proofs from the same in-memory key still pay that cost unless
             // the caller caches the layout externally.
             region_starts: None,
+            #[cfg(feature = "gpu")]
+            gpu_columns: Default::default(),
         })
     }
 
