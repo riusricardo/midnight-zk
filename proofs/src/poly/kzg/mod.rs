@@ -341,6 +341,7 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
             let point_sets: Vec<_> = order.iter().map(|&i| point_sets[i].clone()).collect();
             (q_polys, point_sets)
         };
+        crate::plonk::phase_trace::mark("open_q");
 
         let f_poly = {
             let f_polys: Vec<_> = point_sets
@@ -353,12 +354,14 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
                 .collect();
             poly_inner_product(&f_polys.iter().collect::<Vec<_>>(), powers(x2))
         };
+        crate::plonk::phase_trace::mark("open_f");
 
         let f_com = Self::commit(
             params,
             &f_poly,
             PolynomialLabel::Custom("multi_open_batch".into()),
         );
+        crate::plonk::phase_trace::mark("open_f_commit");
         transcript.write(&f_com).map_err(|_| Error::OpeningError)?;
 
         let x3: E::Fr = transcript.squeeze_challenge();
@@ -370,6 +373,7 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
         for eval in &q_evals {
             transcript.write(eval).map_err(|_| Error::OpeningError)?;
         }
+        crate::plonk::phase_trace::mark("open_evals");
 
         let x4: E::Fr = transcript.squeeze_challenge();
 
@@ -381,12 +385,14 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
             poly_inner_product(&polys, powers)
         };
         let v = eval_polynomial(&final_poly, x3);
+        crate::plonk::phase_trace::mark("open_final");
 
         let pi = {
             let pi_poly = Polynomial::<_, Coeff> {
                 values: kate_division(&(&final_poly - v).values, x3),
                 _marker: PhantomData,
             };
+            crate::plonk::phase_trace::mark("open_pi_div");
             Self::commit(
                 params,
                 &pi_poly,

@@ -856,6 +856,7 @@ impl<F: PrimeField> Evaluator<F> {
                 &template, values, start, fixed, advice, instance, log_scale, log_n,
             );
         });
+        crate::plonk::phase_trace::mark("h_gates");
 
         // Permutations
         if !cs.permutation().columns.is_empty() {
@@ -949,6 +950,7 @@ impl<F: PrimeField> Evaluator<F> {
                 }
             });
         }
+        crate::plonk::phase_trace::mark("h_permutation");
 
         // Pre-compute all lookup cosets in parallel. This trades peak memory
         // for parallelism: the FFTs for different lookups can now overlap.
@@ -1145,6 +1147,7 @@ impl<F: PrimeField> Evaluator<F> {
                 }
             }
         });
+        crate::plonk::phase_trace::mark("h_lookups_trash");
 
         values
     }

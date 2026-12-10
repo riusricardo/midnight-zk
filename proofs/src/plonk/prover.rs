@@ -103,6 +103,7 @@ where
     let domain = &pk.vk.domain;
 
     let instance = compute_instances(params, pk, instances, nb_committed_instances, transcript)?;
+    super::phase_trace::mark("instances");
 
     let advice_polys = parse_advices(pk, circuit, instances, &mut rng)?;
 
@@ -140,6 +141,7 @@ where
             })
             .collect::<Result<Vec<_>, Error>>()?
     };
+    super::phase_trace::mark("multiplicities");
 
     let logup_multiplicities_len = logup_multiplicities.len();
     // The advice columns and the multiplicities form the phase1 group.
@@ -167,6 +169,7 @@ where
         Polynomial::to_delta,
         transcript,
     )?;
+    super::phase_trace::mark("phase1_commit");
 
     // Sample theta challenge for keeping lookup columns linearly independent
     let theta: F = transcript.squeeze_challenge();
@@ -197,6 +200,7 @@ where
         gamma,
         perm_blindings,
     );
+    super::phase_trace::mark("perm_z");
 
     for (i, poly) in perm_z_polys.into_iter().enumerate() {
         if phase2_polys_map
@@ -243,6 +247,7 @@ where
             }
         }
     }
+    super::phase_trace::mark("logup");
 
     for (i, trash) in pk.vk.cs.trashcans.iter().enumerate() {
         let p = trash.compute_trash_poly(
@@ -257,6 +262,7 @@ where
             return Err(Error::DuplicatedLabel);
         }
     }
+    super::phase_trace::mark("trash");
 
     let phase2_committed = argument::prover::Committed::commit::<PCS, T, _>(
         params,
@@ -264,6 +270,7 @@ where
         Polynomial::to_double_delta,
         transcript,
     )?;
+    super::phase_trace::mark("phase2_commit");
 
     // Obtain challenge for keeping all separate gates linearly independent
     let y: F = transcript.squeeze_challenge();
@@ -277,6 +284,7 @@ where
 
     let phase1_committed = phase1_committed.into_coeff(fft_domain);
     let phase2_committed = phase2_committed.into_coeff(fft_domain);
+    super::phase_trace::mark("into_coeff");
 
     Ok(ProverTrace {
         instance_polys,
@@ -322,6 +330,7 @@ where
     // and commit to the limbs as one group
     let quotient_committed =
         compute_h_poly::<F, PCS, T>(params, &pk.fft_domain, nu_poly, transcript)?;
+    super::phase_trace::mark("h_commit");
 
     let ProverTrace {
         instance_polys,
@@ -377,8 +386,12 @@ where
         &quotient_evaluated,
         &x_rotations,
     );
+    super::phase_trace::mark("evaluate");
 
-    PCS::multi_open(params, &queries, transcript).map_err(|_| Error::ConstraintSystemFailure)
+    let opened =
+        PCS::multi_open(params, &queries, transcript).map_err(|_| Error::ConstraintSystemFailure);
+    super::phase_trace::mark("multi_open");
+    opened
 }
 
 /// This creates a proof for the provided `circuit` when given the public
@@ -408,6 +421,7 @@ where
     // the process's one proof in flight (`poly::kzg::split`).
     #[cfg(feature = "gpu")]
     let _in_flight = crate::poly::kzg::split::proof_in_flight();
+    super::phase_trace::begin();
     let trace = compute_trace(
         params,
         pk,
@@ -418,14 +432,16 @@ where
         transcript,
         &mut rng,
     )?;
-    finalise_proof(
+    let proof = finalise_proof(
         params,
         pk,
         #[cfg(feature = "committed-instances")]
         nb_committed_instances,
         trace,
         transcript,
-    )
+    );
+    super::phase_trace::end(pk.vk.domain.k());
+    proof
 }
 
 pub(super) fn compute_instances<F, PCS, T>(
@@ -537,6 +553,7 @@ where
         meta.constants.clone(),
         pk.region_starts.as_deref(),
     )?;
+    super::phase_trace::mark("advice_synthesize");
 
     let mut advice_polys = batch_invert_rational::<F>(witness.advice);
 
@@ -552,6 +569,7 @@ where
             }
         }
     }
+    super::phase_trace::mark("advice_invert");
 
     Ok(advice_polys)
 }
@@ -582,6 +600,7 @@ pub(super) fn compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>
         .par_iter()
         .map(|poly| fft_domain.coeff_to_extended(poly.clone()))
         .collect();
+    super::phase_trace::mark("h_cosets");
 
     // Evaluate the numerator polynomial nu(X) of the quotient polynomial
     // h(X) = nu(X) / (X^n-1): nu(X) is a random linear combination of all
@@ -634,9 +653,11 @@ where
     let domain = fft_domain.domain();
     // Construct quotient polynomial h(X) = nu(X) / (X^n - 1) in evaluation form
     let h_poly = domain.divide_by_vanishing_poly(nu_poly);
+    super::phase_trace::mark("h_divide");
 
     // Convert h(X) to coefficient form
     let mut h_poly = fft_domain.extended_to_coeff(h_poly);
+    super::phase_trace::mark("h_to_coeff");
 
     // Let n  := size of the evaluation domain.
     // Let cs := constrain system degree.
@@ -668,6 +689,7 @@ where
             )
         })
         .collect();
+    super::phase_trace::mark("h_limbs");
 
     argument::prover::Committed::commit::<PCS, T, _>(params, h_limbs, Polynomial::clone, transcript)
 }

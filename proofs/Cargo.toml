@@ -98,5 +98,9 @@ bench-internal = ["criterion"]
 # the gpu_accel module
 gpu = ["midnight-bls12-381-cuda/gpu", "once_cell"]
 
+# One line per proof on stderr with the time of each prover phase
+# (plonk::phase_trace); off, every mark is an empty inline function.
+trace-phases = []
+
 [lib]
 bench = false

@@ -32,6 +32,7 @@ pub(crate) mod evaluation;
 mod keygen;
 pub(crate) mod logup;
 pub mod permutation;
+pub(crate) mod phase_trace;
 pub(crate) mod traces;
 pub(crate) mod trash;
 

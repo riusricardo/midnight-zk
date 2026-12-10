@@ -6,11 +6,83 @@
 //! tests in parallel. Every GPU test therefore takes `gpu_test()` first: it
 //! serializes them, so a counter window sees only its own test's work.
 //!
-//! In every build: commitments computed with BLST alone, to compare with.
+//! In every build: commitments and the verifier's pairing check computed with
+//! BLST alone, to compare with, and a tamper whose bytes still parse, so a
+//! rejection comes from the pairing.
 #![allow(dead_code)] // each test binary uses part of it
 
-use midnight_curves::{Bls12, Fq, G1Affine, G1Projective};
-use midnight_proofs::poly::kzg::{commitment::KZGMultiCommitment, params::ParamsKZG};
+use group::{Curve, Group, GroupEncoding};
+use midnight_curves::{
+    Bls12, Fq, G1Affine, G1Projective, G2Prepared,
+    pairing::{MillerLoopResult, MultiMillerLoop},
+};
+use midnight_proofs::{
+    plonk::Error,
+    poly::kzg::{commitment::KZGMultiCommitment, msm::DualMSM, params::ParamsKZG},
+};
+
+/// The pairing check of a prepared proof (the equation `DualMSM::check`
+/// evaluates) with BLST alone: the guard's two MSMs by
+/// `G1Projective::multi_exp`, independent of the crate's verifier code.
+pub fn blst_pairing_check(params: &ParamsKZG<Bls12>, guard: &DualMSM<Bls12>) -> bool {
+    fn msm<L>(terms: &[(&L, &Fq, &G1Projective)]) -> G1Affine {
+        let scalars: Vec<Fq> = terms.iter().map(|t| *t.1).collect();
+        let bases: Vec<G1Projective> = terms.iter().map(|t| *t.2).collect();
+        G1Projective::multi_exp(&bases, &scalars).to_affine()
+    }
+    let (left, right) = guard.split();
+    let (left, right) = (msm(&left), msm(&right));
+    let s_g2 = G2Prepared::from(params.s_g2().to_affine());
+    let n_g2 = G2Prepared::from((-params.g2()).to_affine());
+    Bls12::multi_miller_loop(&[(&left, &s_g2), (&right, &n_g2)])
+        .final_exponentiation()
+        .is_identity()
+        .into()
+}
+
+/// What the BLST check makes of a proof: `prepare` (decoding and the
+/// transcript) fails, or the pairing rejects or accepts it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Unparsable,
+    Rejected,
+    Accepted,
+}
+
+impl Verdict {
+    /// The verdict on `prepare`'s result for a proof.
+    pub fn of(params: &ParamsKZG<Bls12>, prepared: Result<DualMSM<Bls12>, Error>) -> Self {
+        match prepared {
+            Err(_) => Verdict::Unparsable,
+            Ok(guard) if blst_pairing_check(params, &guard) => Verdict::Accepted,
+            Ok(_) => Verdict::Rejected,
+        }
+    }
+}
+
+/// The bytes ahead of the points of a commitment group in a proof: its
+/// polynomial count, a little-endian `u32` (`KZGMultiCommitment`'s
+/// `Hashable::to_bytes`).
+const GROUP_COUNT_BYTES: usize = 4;
+
+/// `proof` with its first commitment, the first compressed G1 point of the
+/// commitment group it starts with, moved to another valid point (P + G). The
+/// bytes still parse, so a verifier must reject the proof at the pairing, not
+/// at decoding (a flipped bit of a compressed point most likely fails
+/// decoding). Panics if the proof does not start with a non-empty group.
+pub fn tamper_first_commitment(proof: &[u8]) -> Vec<u8> {
+    let count = u32::from_le_bytes(proof[..GROUP_COUNT_BYTES].try_into().expect("a group count"));
+    assert!(count > 0, "the proof does not start with a non-empty commitment group");
+    let mut repr = <G1Affine as GroupEncoding>::Repr::default();
+    let at = GROUP_COUNT_BYTES..GROUP_COUNT_BYTES + repr.as_ref().len();
+    repr.as_mut().copy_from_slice(&proof[at.clone()]);
+    let point: G1Affine =
+        Option::from(G1Affine::from_bytes(&repr)).expect("the first group does not start with a G1 point");
+    let moved = (G1Projective::from(point) + G1Projective::generator()).to_affine();
+    let mut tampered = proof.to_vec();
+    tampered[at].copy_from_slice(moved.to_bytes().as_ref());
+    tampered
+}
 
 /// BLST's KZG commitment to the Lagrange values `values`: a
 /// multi-exponentiation over the first `values.len()` Lagrange bases.
