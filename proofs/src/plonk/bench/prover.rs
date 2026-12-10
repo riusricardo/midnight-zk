@@ -611,6 +611,10 @@ where
     #[cfg(not(feature = "committed-instances"))]
     let nb_committed_instances: usize = 0;
 
+    // A commitment group gives the CPU a share of its MSMs only while this is
+    // the process's one proof in flight (`poly::kzg::split`).
+    #[cfg(feature = "gpu")]
+    let _in_flight = crate::poly::kzg::split::proof_in_flight();
     let trace = compute_trace(
         params,
         pk,

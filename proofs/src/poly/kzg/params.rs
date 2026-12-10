@@ -1,10 +1,17 @@
 use std::{fmt::Debug, io};
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
+
+#[cfg(feature = "gpu")]
+use once_cell::sync::OnceCell;
 
 use ff::{Field, PrimeField};
 use group::{Curve, Group, GroupEncoding, UncompressedEncoding, prime::PrimeCurveAffine};
 use midnight_curves::pairing::{Engine, MultiMillerLoop};
 use rand_core::RngCore;
 
+#[cfg(feature = "gpu")]
+use crate::gpu_accel::PrecomputedBases;
 use crate::{
     poly::{PolynomialBasis, PolynomialRepresentation},
     utils::{
@@ -15,7 +22,12 @@ use crate::{
 };
 
 /// These are the public parameters for the polynomial commitment scheme.
-#[derive(Debug, Clone)]
+///
+/// With the `gpu` feature, the bases of `g` and `g_lagrange` are also kept on
+/// the GPU, uploaded the first time a commitment needs them (see
+/// [`super::gpu`]); clones share them and `downsize` drops them.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "gpu"), derive(Debug))]
 pub struct ParamsKZG<E: Engine> {
     pub(crate) g: Vec<E::G1Affine>,
     pub(crate) g_lagrange: Vec<E::G1Affine>,
@@ -31,6 +43,30 @@ pub struct ParamsKZG<E: Engine> {
     pub(crate) g_lagrange_double_delta: Vec<E::G1Affine>,
     pub(crate) g2: E::G2,
     pub(crate) s_g2: E::G2,
+    /// `g` on the GPU, uploaded on first use.
+    #[cfg(feature = "gpu")]
+    pub(crate) g_gpu: Arc<OnceCell<PrecomputedBases>>,
+    /// `g_lagrange` on the GPU, uploaded on first use. The delta bases are not
+    /// uploaded: a delta-encoded polynomial is decoded on the host and
+    /// committed against these.
+    #[cfg(feature = "gpu")]
+    pub(crate) g_lagrange_gpu: Arc<OnceCell<PrecomputedBases>>,
+}
+
+// GPU builds: the device base caches have no `Debug`, so print the host fields
+// (the SRS vectors by length). Other builds keep upstream's derived `Debug`.
+#[cfg(feature = "gpu")]
+impl<E: Engine> Debug for ParamsKZG<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParamsKZG")
+            .field("g_len", &self.g.len())
+            .field("g_lagrange_len", &self.g_lagrange.len())
+            .field("g_lagrange_delta_len", &self.g_lagrange_delta.len())
+            .field("g_lagrange_double_delta_len", &self.g_lagrange_double_delta.len())
+            .field("g2", &self.g2)
+            .field("s_g2", &self.s_g2)
+            .finish()
+    }
 }
 
 /// Builds the suffix-sum of an affine SRS: `out[i] = sum_{j=i}^{n-1} input[j]`.
@@ -141,6 +177,13 @@ where
         self.g_lagrange = g_to_lagrange(&self.g, new_k);
         self.g_lagrange_delta = suffix_sum(&self.g_lagrange);
         self.g_lagrange_double_delta = suffix_sum(&self.g_lagrange_delta);
+        // The device bases were uploaded for the old domain and are shared with
+        // clones: start new caches, so this params uploads its own bases.
+        #[cfg(feature = "gpu")]
+        {
+            self.g_gpu = Default::default();
+            self.g_lagrange_gpu = Default::default();
+        }
     }
 
     /// Initializes parameters for the curve, draws toxic secret from given rng.
@@ -200,6 +243,10 @@ where
             g_lagrange_double_delta,
             g2,
             s_g2,
+            #[cfg(feature = "gpu")]
+            g_gpu: Default::default(),
+            #[cfg(feature = "gpu")]
+            g_lagrange_gpu: Default::default(),
         }
     }
 
@@ -232,6 +279,10 @@ where
             g_lagrange_double_delta,
             g2,
             s_g2,
+            #[cfg(feature = "gpu")]
+            g_gpu: Default::default(),
+            #[cfg(feature = "gpu")]
+            g_lagrange_gpu: Default::default(),
         }
     }
 
@@ -311,6 +362,10 @@ where
             g_lagrange_double_delta,
             g2,
             s_g2,
+            #[cfg(feature = "gpu")]
+            g_gpu: Default::default(),
+            #[cfg(feature = "gpu")]
+            g_lagrange_gpu: Default::default(),
         })
     }
 }
@@ -373,6 +428,22 @@ impl<E: MultiMillerLoop + Debug> ParamsKZG<E> {
 #[cfg(test)]
 mod test {
     use rand_core::OsRng;
+
+    /// GPU builds print the host fields (the device caches have no `Debug`).
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_params_print_their_host_fields() {
+        let params: ParamsKZG<midnight_curves::Bls12> = ParamsKZG::unsafe_setup(2, OsRng);
+        let printed = format!("{params:?}");
+        assert!(
+            printed.starts_with(
+                "ParamsKZG { g_len: 4, g_lagrange_len: 4, g_lagrange_delta_len: 4, \
+                 g_lagrange_double_delta_len: 4, g2: "
+            ),
+            "{printed}"
+        );
+        assert!(printed.contains(", s_g2: "), "{printed}");
+    }
 
     use crate::{
         poly::{

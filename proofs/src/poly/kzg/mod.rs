@@ -25,6 +25,12 @@ pub mod msm;
 /// KZG commitment scheme
 pub mod params;
 mod utils;
+/// The GPU branch of the commitments
+#[cfg(feature = "gpu")]
+mod gpu;
+/// Sharing a commitment group between the GPU and the CPU
+#[cfg(feature = "gpu")]
+pub(crate) mod split;
 
 use std::{fmt::Debug, hash::Hash};
 
@@ -128,6 +134,15 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
             "polynomials and labels must have the same length"
         );
         PolynomialLabel::assert_distinct(labels);
+
+        #[cfg(feature = "gpu")]
+        if let Some(points) = gpu::commit_many(params, polynomials) {
+            return KZGMultiCommitment(
+                (points.into_iter().zip(labels))
+                    .map(|(point, label)| KZGCommitment::Simple(point, label.clone()))
+                    .collect(),
+            );
+        }
 
         let bases = params.bases::<B>();
         KZGMultiCommitment(

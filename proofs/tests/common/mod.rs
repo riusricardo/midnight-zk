@@ -5,7 +5,34 @@
 //! mode and the calibration are process-wide, and the harness runs a binary's
 //! tests in parallel. Every GPU test therefore takes `gpu_test()` first: it
 //! serializes them, so a counter window sees only its own test's work.
+//!
+//! In every build: commitments computed with BLST alone, to compare with.
 #![allow(dead_code)] // each test binary uses part of it
+
+use midnight_curves::{Bls12, Fq, G1Affine, G1Projective};
+use midnight_proofs::poly::kzg::{commitment::KZGMultiCommitment, params::ParamsKZG};
+
+/// BLST's KZG commitment to the Lagrange values `values`: a
+/// multi-exponentiation over the first `values.len()` Lagrange bases.
+pub fn blst_commit_lagrange(params: &ParamsKZG<Bls12>, values: &[Fq]) -> G1Projective {
+    G1Affine::multi_exp_affine(&params.g_lagrange()[..values.len()], values)
+}
+
+/// BLST's KZG commitment to the polynomial with coefficients `coeffs`, of
+/// degree below 2^k: its values on the domain of 2^k points (root `omega`),
+/// from the curves crate's CPU FFT, over the Lagrange bases. KZG commits such
+/// a polynomial to p(s)G either way.
+pub fn blst_commit_coeffs(params: &ParamsKZG<Bls12>, coeffs: &[Fq], k: u32, omega: Fq) -> G1Projective {
+    let mut values = coeffs.to_vec();
+    values.resize(1 << k, Fq::from(0));
+    midnight_curves::fft::best_fft(&mut values, omega, k);
+    blst_commit_lagrange(params, &values)
+}
+
+/// The points of a commitment group, in its order.
+pub fn points(commitment: &KZGMultiCommitment<Bls12>) -> Vec<G1Projective> {
+    commitment.0.iter().map(|c| *c.as_point()).collect()
+}
 
 #[cfg(feature = "gpu")]
 pub use gpu::*;
@@ -52,6 +79,12 @@ mod gpu {
     /// in Auto mode as well as in forced GPU mode.
     pub fn gpu_ntt_k(k: u32) -> u32 {
         k.max(midnight_bls12_381_cuda::min_ntt_gpu_size().trailing_zeros())
+    }
+
+    /// The log2 size, at least `k`, from which the routing sends an MSM to the GPU
+    /// in Auto mode as well as in forced GPU mode.
+    pub fn gpu_msm_k(k: u32) -> u32 {
+        k.max(midnight_bls12_381_cuda::min_gpu_size().trailing_zeros())
     }
 
     /// Runs `f`, which must do its work on the GPU through this fork's backend
