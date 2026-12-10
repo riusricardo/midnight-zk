@@ -6,7 +6,7 @@ use std::{
 };
 
 use ff::{Field, FromUniformBytes, PrimeField};
-use rand_core::{CryptoRng, OsRng, RngCore};
+use rand_core::{CryptoRng, RngCore};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
@@ -314,6 +314,7 @@ pub(crate) fn finalise_proof<'a, F, PCS, T>(
     #[cfg(feature = "committed-instances")] nb_committed_instances: usize,
     trace: ProverTrace<'a, F>,
     transcript: &mut T,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<(), Error>
 where
     F: ProofField<T::Hash>,
@@ -329,7 +330,7 @@ where
     // Construct the quotient polynomial h(X) = nu(X)/(X^n-1), split it into limbs,
     // and commit to the limbs as one group
     let quotient_committed =
-        compute_h_poly::<F, PCS, T>(params, &pk.fft_domain, nu_poly, transcript)?;
+        compute_h_poly::<F, PCS, T>(params, &pk.fft_domain, nu_poly, transcript, rng)?;
     super::phase_trace::mark("h_commit");
 
     let ProverTrace {
@@ -439,6 +440,7 @@ where
         nb_committed_instances,
         trace,
         transcript,
+        &mut rng,
     );
     super::phase_trace::end(pk.vk.domain.k());
     proof
@@ -658,6 +660,7 @@ pub(crate) fn compute_h_poly<F, PCS, T>(
     fft_domain: &FftDomain<F>,
     nu_poly: Polynomial<F, ExtendedLagrangeCoeff>,
     transcript: &mut T,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<argument::prover::Committed<F, Coeff>, Error>
 where
     F: PrimeField + Hashable<T::Hash>,
@@ -694,7 +697,7 @@ where
     let mut h_limbs = h_poly.chunks_exact(limb_len).map(|v| v.to_vec()).collect::<Vec<_>>();
     drop(h_poly);
 
-    blind_quotient_limbs(&mut h_limbs);
+    blind_quotient_limbs(&mut h_limbs, rng);
 
     let h_limbs = (h_limbs.into_iter().enumerate())
         .map(|(i, h_limb)| {
@@ -714,13 +717,25 @@ where
 /// each boundary between two limbs gets `S` random `t_0, ..., t_{S-1}`, added
 /// as `Σ_i t_i X^{n-S+i}` to the lower limb and subtracted as `Σ_i t_i X^i`
 /// from the upper one. The last limb is padded with `S` zeros.
-fn blind_quotient_limbs<F: PrimeField>(quotient_limbs: &mut [Vec<F>]) {
+///
+/// The `t_i` come from `OsRng`, as upstream draws them; with the test-only
+/// feature `deterministic-quotient` they come from the prover's `rng`, so a
+/// seeded rng gives reproducible proof bytes.
+fn blind_quotient_limbs<F: PrimeField>(
+    quotient_limbs: &mut [Vec<F>],
+    rng: &mut (impl RngCore + CryptoRng),
+) {
+    #[cfg(not(feature = "deterministic-quotient"))]
+    let rng = {
+        let _prover_rng = rng;
+        &mut rand_core::OsRng
+    };
     const S: usize = QUOTIENT_LIMB_BLINDERS;
     let nr_limbs = quotient_limbs.len();
     assert!(nr_limbs >= 2);
 
     for i in 1..nr_limbs {
-        let ts: [F; S] = std::array::from_fn(|_| F::random(OsRng));
+        let ts: [F; S] = std::array::from_fn(|_| F::random(&mut *rng));
         quotient_limbs[i - 1].extend(ts);
         for (coeff, t) in quotient_limbs[i].iter_mut().zip(ts) {
             *coeff -= t;

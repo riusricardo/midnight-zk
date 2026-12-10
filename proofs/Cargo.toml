@@ -91,6 +91,12 @@ dev-curves = ["midnight-curves/dev-curves"]
 # This feature is very powerful for proving statements on committed data.
 committed-instances = []
 
+# Test only: draw the quotient-limb blinders from `create_proof`'s rng instead
+# of OsRng, so a seeded rng gives reproducible proof bytes (the byte-exact
+# GPU-vs-CPU gates). Proofs stay zero-knowledge with a `CryptoRng`; production
+# builds leave it off.
+deterministic-quotient = []
+
 # Feature to expose internal prover types and benchmarking utilities.
 bench-internal = ["criterion"]
 

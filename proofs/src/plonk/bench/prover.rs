@@ -436,6 +436,7 @@ pub(crate) fn finalise_proof<'a, F, PCS, T>(
     #[cfg(feature = "committed-instances")] nb_committed_instances: usize,
     trace: ProverTrace<'a, F>,
     transcript: &mut T,
+    rng: &mut (impl RngCore + CryptoRng),
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
 ) -> Result<(), Error>
 where
@@ -468,12 +469,13 @@ where
                         &pk.fft_domain,
                         nu_poly.clone(),
                         &mut t,
+                        rng,
                     );
                 },
                 criterion::BatchSize::SmallInput,
             )
         });
-        compute_h_poly::<F, PCS, T>(params, &pk.fft_domain, nu_poly, transcript)?
+        compute_h_poly::<F, PCS, T>(params, &pk.fft_domain, nu_poly, transcript, rng)?
     };
 
     let ProverTrace {
@@ -623,7 +625,7 @@ where
         nb_committed_instances,
         instances,
         transcript,
-        rng,
+        &mut *rng,
         group,
     )?;
 
@@ -634,6 +636,7 @@ where
         nb_committed_instances,
         trace,
         transcript,
+        rng,
         group,
     )
 }
