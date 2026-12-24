@@ -7,7 +7,7 @@
 //! with BLST (`common::blst_commit_*`) and run on the GPU. The factor is read
 //! once per process, hence a binary of its own that sets it first.
 //!
-//!   ICICLE_BACKEND_INSTALL_DIR=<install> MIDNIGHT_GPU_STRICT=1 \
+//!   ICICLE_BACKEND_INSTALL_DIR=<install> \
 //!     cargo test --release --features gpu --test gpu_commit_precompute
 #![cfg(feature = "gpu")]
 
@@ -48,7 +48,7 @@ fn precomputed_bases_commit_as_blst() {
     // SAFETY: set before any thread of this binary reads the environment (the
     // test takes the GPU guard only afterwards, and it is this binary's only test).
     unsafe { std::env::set_var("MIDNIGHT_MSM_PRECOMPUTE", "2") };
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     assert_eq!(
         msm_precompute_factor(),
         2,

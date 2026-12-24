@@ -135,8 +135,11 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
         );
         PolynomialLabel::assert_distinct(labels);
 
+        // Routed to the GPU, the group is committed there or the proof fails.
         #[cfg(feature = "gpu")]
-        if let Some(points) = gpu::commit_many(params, polynomials) {
+        if let Some(points) =
+            gpu::commit_many(params, polynomials).unwrap_or_else(|e| crate::gpu_accel::fail(e))
+        {
             return KZGMultiCommitment(
                 (points.into_iter().zip(labels))
                     .map(|(point, label)| KZGCommitment::Simple(point, label.clone()))
@@ -151,6 +154,7 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
                     let size = polynomial.values.len();
                     assert!(bases.len() >= size);
                     KZGCommitment::Simple(
+                        // cpu: routed
                         commit_msm::<E::G1Affine>(&polynomial.values, &bases[..size]),
                         label.clone(),
                     )
@@ -563,7 +567,7 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
 /// [`msm_pippenger`]. Test builds also compute it with the verifier's MSM
 /// ([`msm_specific`](msm::msm_specific)) and check that both agree.
 pub(crate) fn commit_msm<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve {
-    let res = msm_pippenger(coeffs, bases);
+    let res = msm_pippenger(coeffs, bases); // cpu: definition
     #[cfg(test)]
     assert_eq!(
         res,

@@ -422,28 +422,32 @@ where
     // the process's one proof in flight (`poly::kzg::split`).
     #[cfg(feature = "gpu")]
     let _in_flight = crate::poly::kzg::split::proof_in_flight();
-    super::phase_trace::begin();
-    let trace = compute_trace(
-        params,
-        pk,
-        circuit,
-        #[cfg(feature = "committed-instances")]
-        nb_committed_instances,
-        instances,
-        transcript,
-        &mut rng,
-    )?;
-    let proof = finalise_proof(
-        params,
-        pk,
-        #[cfg(feature = "committed-instances")]
-        nb_committed_instances,
-        trace,
-        transcript,
-        &mut rng,
-    );
-    super::phase_trace::end(pk.vk.domain.k());
-    proof
+    // A GPU operation that fails anywhere below fails the proof, with its
+    // error.
+    super::error::returning_gpu_failures(|| {
+        super::phase_trace::begin();
+        let trace = compute_trace(
+            params,
+            pk,
+            circuit,
+            #[cfg(feature = "committed-instances")]
+            nb_committed_instances,
+            instances,
+            transcript,
+            &mut rng,
+        )?;
+        let proof = finalise_proof(
+            params,
+            pk,
+            #[cfg(feature = "committed-instances")]
+            nb_committed_instances,
+            trace,
+            transcript,
+            &mut rng,
+        );
+        super::phase_trace::end(pk.vk.domain.k());
+        proof
+    })
 }
 
 pub(super) fn compute_instances<F, PCS, T>(
@@ -580,14 +584,17 @@ pub(super) fn compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>
     pk: &ProvingKey<F, PCS>,
     trace: &ProverTrace<'_, F>,
 ) -> Polynomial<F, ExtendedLagrangeCoeff> {
-    // The whole numerator on the GPU when that applies (bit-identical values,
-    // the cosets built on the device); otherwise the CPU path.
+    // The whole numerator on the GPU when the routing sends it there
+    // (bit-identical values, the cosets built on the device), or the proof
+    // fails; otherwise, as routed, the CPU path.
     #[cfg(feature = "gpu")]
-    if let Some(nu) = super::gpu_eval::try_compute_nu_poly(pk, trace) {
+    if let Some(nu) = super::gpu_eval::try_compute_nu_poly(pk, trace)
+        .unwrap_or_else(|e| crate::gpu_accel::fail(e))
+    {
         super::phase_trace::mark("h_eval_gpu");
         return nu;
     }
-    compute_nu_poly_cpu(pk, trace)
+    compute_nu_poly_cpu(pk, trace) // cpu: routed
 }
 
 /// The quotient numerator computed on the CPU (upstream's path).
@@ -622,6 +629,7 @@ pub(super) fn compute_nu_poly_cpu<F: PrimeField, PCS: PolynomialCommitmentScheme
     // Evaluate the numerator polynomial nu(X) of the quotient polynomial
     // h(X) = nu(X) / (X^n-1): nu(X) is a random linear combination of all
     // independent identities
+    // cpu: definition
     pk.ev.evaluate_numerator::<ExtendedLagrangeCoeff>(
         fft_domain,
         &pk.vk.cs,

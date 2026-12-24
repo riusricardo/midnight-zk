@@ -13,21 +13,21 @@
 //! creates at most one proof, the CPU computes at the same time the share of
 //! the group [`split`](super::split) plans for it, and the polynomials below
 //! the crossover, exactly as upstream does: the encoded values against the
-//! host's bases of their encoding. Any GPU failure (the upload, a launch or a
-//! wait) is reported through `note_gpu_fallback` (fatal under
-//! `MIDNIGHT_GPU_STRICT`), and the affected polynomials are committed on the
-//! CPU as upstream commits them.
+//! host's bases of their encoding. A GPU failure (the upload, a launch or a
+//! wait) fails the proof ([`GpuFailure`]): the CPU commits what the routing or
+//! the plan gave it before the group started, never a polynomial the GPU
+//! failed.
 
 use std::time::Instant;
 
 use ff::Field;
-use midnight_bls12_381_cuda::config::{DeviceType, device_type, note_gpu_fallback};
+use midnight_bls12_381_cuda::config::{DeviceType, device_type};
 use midnight_curves::pairing::Engine;
 
 use super::{KZGEngine, commit_msm, params::ParamsKZG, split};
 use crate::{
     gpu_accel::{
-        GpuMsmContext, PrecomputedBases, projective_to_curve, should_use_gpu, try_as_fq_slice,
+        GpuFailure, GpuMsmContext, PrecomputedBases, backend, projective_to_curve, try_as_fq_slice,
         try_as_g1_affine_slice,
     },
     poly::{Polynomial, PolynomialBasis, PolynomialRepresentation},
@@ -35,66 +35,56 @@ use crate::{
 
 /// True iff `E` is `midnight_curves::Bls12`, the only engine the GPU backend
 /// supports (`pairing::Engine: 'static`, so this is an exact `TypeId`
-/// comparison). Any other engine commits on the CPU: its intended path, not a
-/// GPU failure.
+/// comparison). Any other engine has no GPU path and commits on the CPU,
+/// decided before any GPU call.
 pub(crate) fn is_gpu_engine<E: Engine>() -> bool {
     std::any::TypeId::of::<E>() == std::any::TypeId::of::<midnight_curves::Bls12>()
 }
 
-/// The points of the group `polynomials` (in their order), or `None` when the
-/// GPU has no part in it: another engine, the extended Lagrange basis (which
-/// upstream rejects), no polynomial at or above the crossover, or bases that
-/// could not be uploaded (reported). The caller then commits the group as
-/// upstream does.
+/// The points of the group `polynomials` (in their order). `Ok(None)` when
+/// the GPU has no part in it, by the routing: another engine, the extended
+/// Lagrange basis (which upstream rejects), no polynomial at or above the
+/// crossover; the caller then commits the group as upstream does. Once a
+/// polynomial is routed to the GPU, a GPU failure is the group's error.
 pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
     params: &ParamsKZG<E>,
     polynomials: &[&Polynomial<E::Fr, B>],
-) -> Option<Vec<E::G1>> {
+) -> Result<Option<Vec<E::G1>>, GpuFailure> {
     if !is_gpu_engine::<E>() {
-        return None;
+        return Ok(None);
     }
     // How often the values are prefix-summed into Lagrange values.
     let decodes = match B::BASIS {
         PolynomialBasis::Coeff | PolynomialBasis::Lagrange => 0,
         PolynomialBasis::LagrangeDelta => 1,
         PolynomialBasis::LagrangeDoubleDelta => 2,
-        PolynomialBasis::ExtendedLagrange => return None,
+        PolynomialBasis::ExtendedLagrange => return Ok(None),
     };
-    let on_gpu: Vec<bool> = polynomials.iter().map(|p| should_use_gpu(p.values.len())).collect();
+    let on_gpu = polynomials
+        .iter()
+        .map(|p| backend::should_use_gpu(p.values.len()))
+        .collect::<Result<Vec<bool>, _>>()?;
     if !on_gpu.contains(&true) {
-        return None;
+        return Ok(None);
     }
     let host_bases = params.bases::<B>();
     assert!(polynomials.iter().all(|p| host_bases.len() >= p.values.len()));
-    let device_bases = match device_bases(params, B::BASIS) {
-        Ok(bases) => bases,
-        Err(e) => {
-            note_gpu_fallback("MSM (commit_many)", &format!("base upload: {e}"));
-            return None;
-        }
-    };
-    let ctx = match GpuMsmContext::new() {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            note_gpu_fallback("MSM (commit_many)", &format!("context: {e:?}"));
-            return None;
-        }
-    };
+    let device_bases = device_bases(params, B::BASIS)?;
+    let ctx = GpuMsmContext::new()?;
 
-    // Upstream's commitment of a polynomial, on the CPU.
+    // Upstream's commitment of a polynomial, on the CPU: for the polynomials
+    // below the crossover and the CPU's planned share.
     let cpu_commit = |i: usize| -> E::G1 {
         let values = &polynomials[i].values;
+        // cpu: routed
         commit_msm::<E::G1Affine>(values, &host_bases[..values.len()])
     };
     // The GPU's commitment of a polynomial, against the device bases.
-    let gpu_commit = |i: usize| -> Result<E::G1, String> {
+    let gpu_commit = |i: usize| -> Result<E::G1, GpuFailure> {
         let values = &polynomials[i].values;
         let scalars = gpu_scalars(values, decodes, params.g_lagrange.len(), device_bases);
         let fq = try_as_fq_slice(&scalars).expect("E is Bls12");
-        let point = ctx
-            .msm_with_device_bases_async(fq, device_bases)
-            .and_then(|handle| handle.wait())
-            .map_err(|e| format!("{e:?}"))?;
+        let point = ctx.msm_with_device_bases_async(fq, device_bases)?.wait()?;
         Ok(projective_to_curve::<E::G1Affine>(point))
     };
 
@@ -116,7 +106,9 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
     }
 
     let mut points: Vec<Option<E::G1>> = vec![None; polynomials.len()];
-    let (cpu_done, gpu_time, gpu_failed) = std::thread::scope(|scope| {
+    // The scope joins the CPU's thread before it returns, also when the GPU's
+    // part failed.
+    let (cpu_done, gpu_time, gpu_result) = std::thread::scope(|scope| {
         let cpu_worker = on_cpu.contains(&true).then(|| {
             scope.spawn(|| {
                 (0..polynomials.len())
@@ -129,21 +121,17 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
             })
         });
         let start = Instant::now();
-        let mut gpu_failed = false;
-        for i in (0..polynomials.len()).filter(|&i| !on_cpu[i]) {
-            points[i] = Some(gpu_commit(i).unwrap_or_else(|detail| {
-                note_gpu_fallback("MSM (commit_many)", &detail);
-                gpu_failed = true;
-                cpu_commit(i)
-            }));
-        }
+        let gpu_result = (0..polynomials.len())
+            .filter(|&i| !on_cpu[i])
+            .try_for_each(|i| gpu_commit(i).map(|point| points[i] = Some(point)));
         let gpu_time = start.elapsed();
         let cpu_done = match cpu_worker {
             Some(worker) => worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
             None => Vec::new(),
         };
-        (cpu_done, gpu_time, gpu_failed)
+        (cpu_done, gpu_time, gpu_result)
     });
+    gpu_result?;
     // Only the planned share's CPU times feed the estimates.
     let mut cpu_times = Vec::new();
     for (i, point, time) in cpu_done {
@@ -152,8 +140,10 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
             cpu_times.push((classes[k], time));
         }
     }
-    split::record_batch(&classes, &shared, &cpu_times, gpu_time, gpu_failed);
-    Some(points.into_iter().map(|p| p.expect("every polynomial was committed")).collect())
+    split::record_batch(&classes, &shared, &cpu_times, gpu_time);
+    Ok(Some(
+        points.into_iter().map(|p| p.expect("every polynomial was committed")).collect(),
+    ))
 }
 
 /// The device copy of the bases a polynomial of `basis` is committed against
@@ -163,15 +153,15 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
 fn device_bases<E: KZGEngine>(
     params: &ParamsKZG<E>,
     basis: PolynomialBasis,
-) -> Result<&PrecomputedBases, String> {
+) -> Result<&PrecomputedBases, GpuFailure> {
     let (cell, host) = match basis {
         PolynomialBasis::Coeff => (&params.g_gpu, &params.g),
         _ => (&params.g_lagrange_gpu, &params.g_lagrange),
     };
     cell.get_or_try_init(|| {
-        let ctx = GpuMsmContext::new().map_err(|e| format!("{e:?}"))?;
-        let bases = try_as_g1_affine_slice::<E::G1Affine>(host).ok_or("E is not Bls12")?;
-        ctx.upload_g1_bases(bases).map_err(|e| format!("{e:?}"))
+        let ctx = GpuMsmContext::new()?;
+        let bases = try_as_g1_affine_slice::<E::G1Affine>(host).expect("E is Bls12");
+        Ok(ctx.upload_g1_bases(bases)?)
     })
 }
 

@@ -14,6 +14,9 @@
 
 pub use backend::{
     CalibrationReport,
+    ErrorKind,
+    GpuError,
+    GpuFailure,
     // MSM context, its async handle, and SRS bases on the device
     GpuMsmContext,
     PrecomputedBases,
@@ -32,6 +35,10 @@ pub use backend::{
 
     calibration_report,
     dispatch_ntt_inplace,
+    // A GPU failure's way out of a proof: `fail` leaves with it through the
+    // signatures that return bare values, `catch` returns it at this crate's
+    // public entries
+    failure::{catch, fail},
     // Type-checked views of this crate's generic types as the line's
     is_fq,
     is_g1_affine,
@@ -40,10 +47,6 @@ pub use backend::{
     msm::MsmHandle,
     projective_to_curve,
     run_calibration,
-    // Routing (`MIDNIGHT_DEVICE`, the calibrated crossovers, whether the GPU
-    // can be used) and the one-line description of the backend
-    should_use_gpu,
-    should_use_gpu_ntt,
     try_as_fq_slice,
     try_as_fq_slice_mut,
     try_as_g1_affine_slice,
@@ -71,28 +74,29 @@ const _BACKEND_LINE_IS_THIS_FORKS_CURVES: fn(
     backend::curves::G1Projective,
 ) = |f, a, p| (f, a, p);
 
-/// Loads the GPU backend, selects the device and warms the GPU up, at start-up,
-/// so that the first proof does not pay for it. Returns the warm-up time, or
-/// `None` when the GPU cannot be used (a missing backend in
-/// `ICICLE_BACKEND_INSTALL_DIR`, a device that does not exist: reported through
-/// `note_gpu_fallback`, so a misconfigured GPU deployment fails under
-/// `MIDNIGHT_GPU_STRICT=1` instead of running on the CPU unnoticed) or when the
-/// warm-up failed (reported, not fatal: it is a pre-load, not correctness).
-pub fn init_gpu_backend() -> Option<std::time::Duration> {
-    if let Err(e) = backend::initialize() {
-        midnight_bls12_381_cuda::config::note_gpu_fallback("backend init", &e);
-        return None;
-    }
-    match GpuMsmContext::new().and_then(|ctx| ctx.warmup()) {
-        Ok(duration) => {
-            tracing::info!("GPU backend warmed up in {:?}", duration);
-            Some(duration)
-        }
-        Err(e) => {
-            eprintln!("[GPU-WARN] GPU warmup failed (non-fatal): {}", e);
-            None
-        }
-    }
+/// Whether an MSM of `size` points runs on the GPU (`MIDNIGHT_DEVICE` and the
+/// calibrated crossover); `false` is the CPU, by that rule. A process whose
+/// device mode needs a GPU it cannot use leaves the proof with that failure
+/// ([`fail`]): nothing is routed to the CPU in the GPU's place.
+pub fn should_use_gpu(size: usize) -> bool {
+    backend::should_use_gpu(size).unwrap_or_else(|e| fail(e))
+}
+
+/// Whether an NTT of `size` elements runs on the GPU, as [`should_use_gpu`].
+pub fn should_use_gpu_ntt(size: usize) -> bool {
+    backend::should_use_gpu_ntt(size).unwrap_or_else(|e| fail(e))
+}
+
+/// Start-up: establishes what the process's device mode requires, once, so
+/// that the first proof does not pay for it and a deployment without the GPU
+/// it was configured for does not start. CPU mode (`MIDNIGHT_DEVICE=cpu`)
+/// requires nothing and loads nothing. Auto and forced GPU mode require a
+/// usable GPU: the backend libraries, the configured device, a warm-up
+/// operation of every proof line and, in Auto mode, the calibration. The
+/// error names the device, the cause and the CPU mode; a process that goes on
+/// after it gets the same error from every proof.
+pub fn init_gpu_backend() -> Result<(), GpuError> {
+    backend::initialize()
 }
 
 #[cfg(test)]

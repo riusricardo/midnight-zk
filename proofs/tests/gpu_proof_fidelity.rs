@@ -34,7 +34,7 @@
 //! processes (the device is fixed per process):
 //!
 //!   MIDNIGHT_DEVICE=cpu FIDELITY_DUMP=/tmp/cpu.bin <test binary> --nocapture
-//!   MIDNIGHT_DEVICE=gpu MIDNIGHT_GPU_STRICT=1 FIDELITY_EXPECT=/tmp/cpu.bin \
+//!   MIDNIGHT_DEVICE=gpu FIDELITY_EXPECT=/tmp/cpu.bin \
 //!     <test binary> --nocapture
 //!
 //! `FIDELITY_DUMP` writes the proof bytes; `FIDELITY_EXPECT` asserts byte
@@ -43,11 +43,11 @@
 //! commitment must be rejected. Byte equality also covers the verifying key:
 //! the transcript starts with its hash.
 //!
-//! Under `MIDNIGHT_GPU_STRICT=1` (how every gate runs) with the GPU in use, the
-//! proof must also have run on it: this fork's backend line launched MSMs,
-//! NTTs and the quotient evaluation, and nothing fell back (op counters).
-//! Without strict mode the bytes are checked whichever device ran, so a GPU
-//! that fails falls back to the CPU and the CPU's bytes are checked.
+//! Where the routing sends the proof's operations to the GPU (forced GPU
+//! mode, and Auto when the circuit reaches both crossovers), the proof must
+//! also have run on it: this fork's backend line launched MSMs, NTTs and the
+//! quotient evaluation (op counters). A device mode that needs a GPU it cannot
+//! use fails the test; only `MIDNIGHT_DEVICE=cpu` proves on the CPU.
 
 #![cfg(all(feature = "committed-instances", feature = "deterministic-quotient"))]
 
@@ -266,22 +266,22 @@ fn gpu_proof_bytes_match_cpu() {
     #[cfg(feature = "gpu")]
     let on_gpu = {
         use midnight_bls12_381_cuda::{
-            config::{DeviceType, device_type, gpu_strict},
+            config::{DeviceType, device_type},
             min_gpu_size, min_ntt_gpu_size,
         };
         let mode = device_type();
+        let gpu_msm = midnight_bls12_381_cuda::should_use_gpu(1 << K)
+            .expect("the device mode needs a GPU that cannot be used");
         if mode == DeviceType::Cpu {
             assert!(
-                !midnight_bls12_381_cuda::should_use_gpu(1 << K),
+                !gpu_msm,
                 "MIDNIGHT_DEVICE=cpu must keep every MSM on the CPU"
             );
         }
-        // Under strict mode the proof must run on the GPU: in forced GPU mode always,
-        // in Auto mode when K reaches both crossovers (the routing rule, written out).
-        let routed = mode == DeviceType::Gpu
-            || (mode == DeviceType::Auto
-                && (1usize << K) >= min_gpu_size().max(min_ntt_gpu_size()));
-        gpu_strict() && routed
+        // The proof must run on the GPU in forced GPU mode always, and in Auto
+        // mode when K reaches both crossovers (the routing rule, written out).
+        mode == DeviceType::Gpu
+            || (mode == DeviceType::Auto && (1usize << K) >= min_gpu_size().max(min_ntt_gpu_size()))
     };
 
     let params = ParamsKZG::<Bls12>::unsafe_setup(K, ChaCha8Rng::seed_from_u64(0xF1DE));
@@ -321,7 +321,7 @@ fn gpu_proof_bytes_match_cpu() {
     #[cfg(feature = "gpu")]
     let proof = if on_gpu {
         use midnight_proofs::gpu_accel::backend::diag::OpKind;
-        let _gpu = common::gpu_test().expect("strict mode without a GPU");
+        let _gpu = common::gpu_test();
         common::expect_gpu_ops(&[OpKind::Msm, OpKind::Ntt, OpKind::GraphEval], prove)
     } else {
         prove()
@@ -329,13 +329,9 @@ fn gpu_proof_bytes_match_cpu() {
     #[cfg(not(feature = "gpu"))]
     let proof = prove();
 
-    #[cfg(feature = "gpu")]
-    let gpu_fallbacks = midnight_bls12_381_cuda::config::gpu_fallback_count();
-    #[cfg(not(feature = "gpu"))]
-    let gpu_fallbacks = 0;
     let digest = blake2b_simd::Params::new().hash_length(16).hash(&proof);
     println!(
-        "MIDNIGHT_DEVICE={device} gpu_fallbacks={gpu_fallbacks} proof_len={} blake2b-128={}",
+        "MIDNIGHT_DEVICE={device} proof_len={} blake2b-128={}",
         proof.len(),
         digest.to_hex(),
     );

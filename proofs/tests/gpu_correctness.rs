@@ -16,7 +16,7 @@
 //! The CPU references call midnight-curves directly: under forced GPU mode this
 //! crate's own transforms run on the GPU.
 //!
-//!   ICICLE_BACKEND_INSTALL_DIR=<backend install> MIDNIGHT_GPU_STRICT=1 \
+//!   ICICLE_BACKEND_INSTALL_DIR=<backend install> \
 //!     cargo test --test gpu_correctness --features gpu --release
 
 #![cfg(feature = "gpu")]
@@ -43,7 +43,7 @@ fn random_values(seed: u64, n: usize) -> Vec<Fq> {
 /// differs from midnight_curves'.
 #[test]
 fn gpu_forward_ntt_matches_cpu() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k0 = gpu_ntt_k(12);
     for k in [k0, k0 + 2, k0 + 4] {
         let domain = EvaluationDomain::<Fq>::new(1, k);
@@ -64,7 +64,7 @@ fn gpu_forward_ntt_matches_cpu() {
 /// inverse, and the forward/inverse pair must round-trip.
 #[test]
 fn gpu_inverse_ntt_matches_cpu_and_roundtrips() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k0 = gpu_ntt_k(12);
     for k in [k0, k0 + 2, k0 + 4] {
         let n = 1usize << k;
@@ -105,7 +105,7 @@ fn gpu_inverse_ntt_matches_cpu_and_roundtrips() {
 /// `extended_to_lagrange` to the evaluations.
 #[test]
 fn gpu_extended_transforms_match_cpu() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k0 = gpu_ntt_k(12);
     // j = 3 doubles the domain, j = 5 quadruples it.
     for (j, k) in [(3, k0), (5, k0), (5, k0 + 2)] {
@@ -374,7 +374,7 @@ mod e2e {
     /// fallback.
     #[test]
     fn gpu_full_proof_verifies() {
-        let Some(_gpu) = gpu_test() else { return };
+        let _gpu = gpu_test();
         let k0 = gpu_msm_k(gpu_ntt_k(12));
         for k in [k0, k0 + 2, k0 + 4] {
             prove_and_verify(k);

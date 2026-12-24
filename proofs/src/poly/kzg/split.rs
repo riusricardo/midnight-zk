@@ -176,15 +176,12 @@ fn blend(old: Option<f64>, new: f64) -> f64 {
 }
 
 /// Records a batch the plan split: the CPU's MSMs with their times, and the
-/// GPU's share (the MSMs `on_cpu` leaves to it) with the time it took, unless
-/// one of the GPU's MSMs failed and was computed on the CPU (that time is not
-/// the GPU's).
+/// GPU's share (the MSMs `on_cpu` leaves to it) with the time it took.
 pub(crate) fn record_batch(
     classes: &[MsmClass],
     on_cpu: &[bool],
     cpu: &[(MsmClass, Duration)],
     gpu_time: Duration,
-    gpu_failed: bool,
 ) {
     let gpu_classes: Vec<MsmClass> = classes
         .iter()
@@ -192,10 +189,7 @@ pub(crate) fn record_batch(
         .filter(|(_, cpu)| !**cpu)
         .map(|(class, _)| *class)
         .collect();
-    record(
-        cpu,
-        (!gpu_failed).then_some((gpu_classes.as_slice(), gpu_time)),
-    );
+    record(cpu, Some((gpu_classes.as_slice(), gpu_time)));
 }
 
 /// Records a batch: the time of each CPU MSM, and the GPU's MSMs with the time
@@ -435,15 +429,19 @@ mod tests {
             &[true, false, false],
             &[(a, Duration::from_secs(1))],
             Duration::from_secs(6),
-            false,
         );
         assert_eq!(
             estimates_of(&[a, b]),
             vec![est(Some(1.0), None), est(None, Some(3.0))]
         );
-        // One of the GPU's MSMs failed: the batch's time is not the GPU's.
-        record_batch(&[c], &[false], &[], Duration::from_secs(5), true);
-        assert_eq!(estimates_of(&[c]), vec![est(None, None)]);
+        // A batch the CPU took whole records nothing for the GPU.
+        record_batch(
+            &[c],
+            &[true],
+            &[(c, Duration::from_secs(5))],
+            Duration::ZERO,
+        );
+        assert_eq!(estimates_of(&[c]), vec![est(Some(5.0), None)]);
     }
 
     #[test]

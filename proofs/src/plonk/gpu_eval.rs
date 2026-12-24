@@ -14,18 +14,18 @@
 //!
 //! Field arithmetic is exact, so each row's value equals the CPU path's
 //! (`Evaluator::evaluate_numerator`) bit for bit even where the program groups
-//! the operations differently; the terms are folded in the CPU's order. It runs
-//! only when the field is midnight's BLS12-381 scalar field, the GPU path is
-//! chosen for this size (`should_use_gpu_ntt`: never in CPU mode, so CPU mode
-//! does not touch the GPU), the installed backend has the kernel and the device
-//! has the memory. On a GPU failure it reports the fallback (fatal under
-//! `MIDNIGHT_GPU_STRICT`) and returns `None`, and the caller runs the CPU path
-//! from the start.
+//! the operations differently; the terms are folded in the CPU's order. The
+//! quotient is routed here when the field is midnight's BLS12-381 scalar field
+//! and the routing sends this size to the GPU (`should_use_gpu_ntt`: never in
+//! CPU mode, so CPU mode does not touch the GPU); otherwise the caller computes
+//! it on the CPU, as routed. Once routed here it is computed here or the proof
+//! fails: a backend without the kernel, a constraint system the program does
+//! not express, a device without the memory and any failed GPU call are errors
+//! ([`GpuFailure`]), never a reason to compute it on the CPU.
 
 use std::sync::{Arc, Mutex};
 
 use ff::{Field, PrimeField};
-use midnight_bls12_381_cuda::config::note_gpu_fallback;
 
 use super::{
     Any, ConstraintSystem, Expression, ProvingKey,
@@ -34,14 +34,16 @@ use super::{
 };
 use crate::{
     gpu_accel::{
+        ErrorKind, GpuFailure,
         backend::{
+            self,
             curves::Fq,
             graph_eval::{
                 self as ge, CacheReservation, Calc, Column, DeviceColumns, GraphProgram, Limbs,
                 MixedColumns, Src, op, src,
             },
         },
-        should_use_gpu_ntt, try_as_fq_slice, try_as_fq_slice_mut,
+        is_fq, try_as_fq_slice, try_as_fq_slice_mut,
     },
     poly::{
         Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, PolynomialLabel,
@@ -332,32 +334,31 @@ fn key_host_columns<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
         .collect()
 }
 
-/// The key's device columns, uploading them on first use if the budget allows.
+/// The key's device columns, uploaded on first use: `None` when the budget
+/// does not hold them (each proof then uploads the key's columns it reads from
+/// the host, a decision made before any GPU call). An upload that fails is the
+/// proof's failure.
 fn key_columns<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, PCS>,
-) -> Option<Arc<CachedKey>> {
-    let mut cached = pk.gpu_columns.0.lock().ok()?;
+) -> Result<Option<Arc<CachedKey>>, GpuFailure> {
+    // The guarded value is replaced in one assignment, so it is whole even if
+    // a holder of the lock panicked.
+    let mut cached = pk.gpu_columns.0.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = &*cached {
-        return Some(c.clone());
+        return Ok(Some(c.clone()));
     }
     let host = key_host_columns(pk);
-    let reservation =
-        ge::reserve_key_cache(ge::device_bytes(pk.vk.domain.extended_len(), host.len()))?;
-    match ge::upload_columns(&host) {
-        Ok(columns) => {
-            let c = Arc::new(CachedKey {
-                columns,
-                _reservation: reservation,
-            });
-            *cached = Some(c.clone());
-            Some(c)
-        }
-        Err(e) => {
-            // The proof still runs, reading the key from the host.
-            note_gpu_fallback("proving-key columns upload", &e.to_string());
-            None
-        }
-    }
+    let Some(reservation) =
+        ge::reserve_key_cache(ge::device_bytes(pk.vk.domain.extended_len(), host.len()))
+    else {
+        return Ok(None);
+    };
+    let c = Arc::new(CachedKey {
+        columns: ge::upload_columns(&host)?,
+        _reservation: reservation,
+    });
+    *cached = Some(c.clone());
+    Ok(Some(c))
 }
 
 /// `F` viewed as `Fq` (the caller checked that `F` is `Fq`).
@@ -365,13 +366,14 @@ fn fq<F: PrimeField>(s: &[F]) -> &[Fq] {
     try_as_fq_slice(s).expect("F is Fq (checked by try_compute_nu_poly)")
 }
 
-fn fq_scalar<F: PrimeField>(x: &F) -> Option<Fq> {
-    try_as_fq_slice(std::slice::from_ref(x)).map(|s| s[0])
+fn fq_scalar<F: PrimeField>(x: &F) -> Fq {
+    fq(std::slice::from_ref(x))[0]
 }
 
-/// `GraphEvaluator<F>` viewed as `GraphEvaluator<Fq>` (`F` is `Fq`, checked).
-fn as_fq_graph<F: PrimeField>(ev: &GraphEvaluator<F>) -> Option<&GraphEvaluator<Fq>> {
-    (ev as &dyn std::any::Any).downcast_ref()
+/// `GraphEvaluator<F>` viewed as `GraphEvaluator<Fq>` (`F` is `Fq`, checked
+/// by `try_compute_nu_poly`).
+fn as_fq_graph<F: PrimeField>(ev: &GraphEvaluator<F>) -> &GraphEvaluator<Fq> {
+    (ev as &dyn std::any::Any).downcast_ref().expect("F is Fq")
 }
 
 /// Where the program's auxiliary columns come from: `0..3` l0, l_last,
@@ -411,8 +413,8 @@ fn build_program<F: PrimeField>(
     cs: &ConstraintSystem<F>,
     beta: F,
     n_pk: usize,
-) -> Option<(GraphProgram, Layout)> {
-    let gates = as_fq_graph(&evaluator.custom_gates)?;
+) -> Result<(GraphProgram, Layout), GpuFailure> {
+    let gates = as_fq_graph(&evaluator.custom_gates);
     let mut b = Builder::default();
     let one_c = b.constant(ge::fq_limbs(&Fq::ONE));
     let zero_c = b.constant(ge::fq_limbs(&Fq::ZERO));
@@ -434,9 +436,9 @@ fn build_program<F: PrimeField>(
     if !columns.is_empty() {
         let n_sets = cs.permutation.num_sets(cs.degree());
         let (beta_q, g_coset, delta) = (
-            fq_scalar(&beta)?,
-            fq_scalar(&domain.g_coset)?,
-            fq_scalar(&F::DELTA)?,
+            fq_scalar(&beta),
+            fq_scalar(&domain.g_coset),
+            fq_scalar(&F::DELTA),
         );
         let last_rotation = -((cs.blinding_factors() + 1) as i32);
         let chunk_len = cs.degree() - 2;
@@ -512,7 +514,7 @@ fn build_program<F: PrimeField>(
         value = b.fold(value, t);
         let (mut table, mut selector, mut sum_helpers) = (zero_c, zero_c, None);
         for (fi, chunk) in chunks.iter().enumerate() {
-            let inlined = b.inline(as_fq_graph(&chunk.graph)?, zero_c);
+            let inlined = b.inline(as_fq_graph(&chunk.graph), zero_c);
             let product = inlined.src(&chunk.product);
             let sum_partial_products = inlined.src(&chunk.sum_partial_products);
             if fi == 0 {
@@ -544,9 +546,12 @@ fn build_program<F: PrimeField>(
     // Trashcans: compressed expression - (1 - q) * trash.
     for (n, ev) in evaluator.trashcans.iter().enumerate() {
         let Expression::Fixed(query) = cs.trashcans[n].selector() else {
-            return None;
+            return Err(GpuFailure::new(
+                ErrorKind::Unsupported,
+                format!("quotient numerator: trashcan {n}'s selector is not a fixed column"),
+            ));
         };
-        let expr = b.inline(as_fq_graph(ev)?, zero_c).result;
+        let expr = b.inline(as_fq_graph(ev), zero_c).result;
         let q = b.column(src::FIXED, query.column_index(), 0);
         let t = layout.proof_column(&mut b, PolynomialLabel::Trash(n), 0);
         let one_minus_q = b.sub(one_c, q);
@@ -555,7 +560,7 @@ fn build_program<F: PrimeField>(
         value = b.fold(value, term);
     }
 
-    Some((b.finish(value), layout))
+    Ok((b.finish(value), layout))
 }
 
 /// The permutation argument's columns as (source kind, index).
@@ -612,10 +617,16 @@ fn used_columns(
     used
 }
 
-/// Whether the quotient goes to the GPU: the field is BLS12-381's scalar field
-/// (`Fq` here) and its extended domain of `ext_len` rows routes to the GPU.
-fn gpu_path_applies<F: PrimeField>(ext_len: usize, y: &F) -> bool {
-    should_use_gpu_ntt(ext_len) && fq_scalar(y).is_some()
+/// Whether the quotient is routed to the GPU: never for a field other than
+/// BLS12-381's scalar field (`Fq` here), which has no GPU path and is decided
+/// before the routing is asked; for `Fq`, as the routing answers for the
+/// extended domain's `ext_len` rows, its error included (the process's mode
+/// needs a GPU it cannot use).
+fn gpu_path_applies<F: PrimeField>(ext_len: usize) -> Result<bool, GpuFailure> {
+    if !is_fq::<F>() {
+        return Ok(false);
+    }
+    Ok(backend::should_use_gpu_ntt(ext_len)?)
 }
 
 /// Device memory the GPU path needs for a domain of `ext_len` rows: the proof's
@@ -633,40 +644,50 @@ fn device_bytes_needed(ext_len: usize, used: &Used, product_base: usize, key_cac
     ge::device_bytes(ext_len, proof + key + 1) + (512 << 20) + MEMORY_MARGIN
 }
 
-/// Whether `need` bytes fit the free memory of the device (`(total, free)`).
-fn fits(memory: Option<(u64, u64)>, need: u64) -> bool {
-    matches!(memory, Some((_, free)) if free >= need)
+/// `need` bytes fit the free memory of the device (`(total, free)`), or the
+/// failure that says which is short.
+fn require_memory(memory: Option<(u64, u64)>, need: u64) -> Result<(), GpuFailure> {
+    match memory {
+        Some((_, free)) if free >= need => Ok(()),
+        Some((_, free)) => Err(GpuFailure::new(
+            ErrorKind::OutOfDeviceMemory,
+            format!("quotient numerator: {need} bytes of device memory needed, {free} free"),
+        )),
+        None => Err(GpuFailure::new(
+            ErrorKind::DeviceUnavailable,
+            "quotient numerator: the device does not report its memory",
+        )),
+    }
 }
 
 /// The quotient numerator (`compute_nu_poly`'s result) computed on the GPU from
-/// the coefficient-form trace, or `None` if the GPU path does not apply or
-/// failed (the caller then computes it on the CPU).
+/// the coefficient-form trace. `Ok(None)` when the quotient is not routed to
+/// the GPU (another field, CPU mode, Auto below the threshold): the caller
+/// computes it on the CPU, as routed. Once routed here, any reason it cannot
+/// be computed here is the proof's failure.
 pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, PCS>,
     trace: &ProverTrace<'_, F>,
-) -> Option<Polynomial<F, ExtendedLagrangeCoeff>> {
+) -> Result<Option<Polynomial<F, ExtendedLagrangeCoeff>>, GpuFailure> {
     let domain = &pk.vk.domain;
     let cs = &pk.vk.cs;
     let ext_len = domain.extended_len();
-    // Size first: in CPU mode this is false and nothing below runs.
-    if !gpu_path_applies(ext_len, &trace.y) {
-        return None;
+    // The routing first: in CPU mode this is false and nothing below runs.
+    if !gpu_path_applies::<F>(ext_len)? {
+        return Ok(None);
     }
-    // A backend without the evaluation does not match this build: reported
-    // (fatal under strict mode), then the CPU computes the quotient.
+    // A backend without the evaluation does not match this build.
     if !ge::is_available() {
-        note_gpu_fallback(
-            "graph evaluation (quotient numerator)",
-            "the CUDA backend provides no graph evaluation",
-        );
-        return None;
+        return Err(GpuFailure::new(
+            ErrorKind::Unsupported,
+            "quotient numerator: the CUDA backend provides no graph evaluation",
+        ));
     }
     let n_pk = pk.sigmas.cosets.len();
     let (program, layout) = build_program(&pk.ev, domain, cs, trace.beta, n_pk)?;
     let advice = trace.phase1_committed.polys_of(&cs.advice_labels());
     let instance = &trace.instance_polys;
-    // The prover builds them so; a mismatch is a bug to report, not a reason
-    // to compute on the CPU.
+    // The prover builds them so; a mismatch is a bug to report.
     assert!(
         advice.len() == cs.num_advice_columns && instance.len() == cs.num_instance_columns,
         "the trace's columns differ from the constraint system's"
@@ -684,32 +705,23 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
     let advice_used: Vec<usize> = (0..advice.len()).filter(|&c| used.advice[c]).collect();
     let instance_used: Vec<usize> = (0..instance.len()).filter(|&c| used.instance[c]).collect();
 
-    let key = key_columns(pk);
-    if !fits(
+    let key = key_columns(pk)?;
+    require_memory(
         ge::device_memory(),
         device_bytes_needed(ext_len, &used, layout.product_base, key.is_some()),
-    ) {
-        return None;
-    }
+    )?;
 
-    let (Some(scalars), Some(omega), Some(g_coset)) = (
-        [
-            trace.beta,
-            trace.gamma,
-            trace.theta,
-            trace.trash_challenge,
-            trace.y,
-        ]
-        .iter()
-        .map(fq_scalar)
-        .collect::<Option<Vec<Fq>>>(),
-        fq_scalar(&domain.get_extended_omega()),
-        fq_scalar(&domain.g_coset),
-    ) else {
-        return None;
-    };
     // Kernel order: beta, gamma, theta, trash challenge, y.
-    let scalars: [Fq; 5] = scalars.try_into().ok()?;
+    let scalars = [
+        trace.beta,
+        trace.gamma,
+        trace.theta,
+        trace.trash_challenge,
+        trace.y,
+    ]
+    .map(|s| fq_scalar(&s));
+    let omega = fq_scalar(&domain.get_extended_omega());
+    let g_coset = fq_scalar(&domain.g_coset);
     // The coset powers of coeff_to_extended: [g_coset, g_coset_inv], where the
     // domain sets g_coset_inv = g_coset^2 (g_coset is a cube root of unity).
     let zeta = [g_coset, g_coset.square()];
@@ -732,13 +744,7 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
     let extended = if coeffs.is_empty() {
         None
     } else {
-        match ge::coset_extend(&coeffs, domain.extended_k(), zeta) {
-            Ok(e) => Some(e),
-            Err(e) => {
-                note_gpu_fallback("coset extension (quotient numerator)", &e.to_string());
-                return None;
-            }
-        }
+        Some(ge::coset_extend(&coeffs, domain.extended_k(), zeta)?)
     };
     let proof_col = |pos: usize| extended.as_ref().map(|e| Column::Device(e, pos));
 
@@ -772,7 +778,7 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
     }
 
     let mut values = domain.empty_extended();
-    let result = ge::eval_graph_mixed(
+    ge::eval_graph_mixed(
         &program,
         MixedColumns {
             fixed: &fixed,
@@ -784,13 +790,9 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
         scalars,
         rot_scale,
         Some(omega),
-        try_as_fq_slice_mut(&mut values[..])?,
-    );
-    if let Err(e) = result {
-        note_gpu_fallback("graph evaluation (quotient numerator)", &e.to_string());
-        return None;
-    }
-    Some(values)
+        try_as_fq_slice_mut(&mut values[..]).expect("F is Fq"),
+    )?;
+    Ok(Some(values))
 }
 
 #[cfg(test)]
@@ -1028,12 +1030,15 @@ mod tests {
     fn the_gpu_path_takes_fq_where_the_ntt_goes_to_the_gpu() {
         for rows in [2usize, 1 << 20] {
             assert_eq!(
-                gpu_path_applies(rows, &Fq::ONE),
-                should_use_gpu_ntt(rows),
+                gpu_path_applies::<Fq>(rows).ok(),
+                backend::should_use_gpu_ntt(rows).ok(),
                 "Fq, {rows} rows"
             );
-            assert!(
-                !gpu_path_applies(rows, &midnight_curves::Fp::ONE),
+            // Another field is not routed: the routing is not asked, so it
+            // needs no GPU.
+            assert_eq!(
+                gpu_path_applies::<midnight_curves::Fp>(rows),
+                Ok(false),
                 "another field, {rows} rows"
             );
         }
@@ -1041,9 +1046,13 @@ mod tests {
 
     #[test]
     fn the_estimate_must_fit_the_free_memory() {
-        assert!(fits(Some((u64::MAX, 100)), 100));
-        assert!(!fits(Some((u64::MAX, 99)), 100));
-        assert!(!fits(None, 0));
+        assert_eq!(require_memory(Some((u64::MAX, 100)), 100), Ok(()));
+        let kind = |memory, need| require_memory(memory, need).map_err(|e| e.kind());
+        assert_eq!(
+            kind(Some((u64::MAX, 99)), 100),
+            Err(ErrorKind::OutOfDeviceMemory)
+        );
+        assert_eq!(kind(None, 0), Err(ErrorKind::DeviceUnavailable));
     }
 
     #[test]
@@ -1063,7 +1072,6 @@ mod tests {
 #[cfg(test)]
 mod numerator_tests {
     use blake2b_simd::State as Blake2bState;
-    use midnight_bls12_381_cuda::config::{gpu_fallback_count, gpu_strict};
     use midnight_curves::Bls12;
     use rand_chacha::ChaCha8Rng;
     use rand_core::SeedableRng;
@@ -1237,11 +1245,11 @@ mod numerator_tests {
 
     #[test]
     fn gpu_numerator_equals_the_cpu_numerator() {
-        if !midnight_bls12_381_cuda::is_gpu_available() {
-            assert!(!gpu_strict(), "no GPU backend under MIDNIGHT_GPU_STRICT=1");
-            eprintln!("SKIPPED gpu_numerator_equals_the_cpu_numerator: no GPU backend");
-            return;
-        }
+        assert!(
+            midnight_bls12_381_cuda::is_gpu_available(),
+            "no GPU backend (ICICLE_BACKEND_INSTALL_DIR?)"
+        );
+        crate::init_gpu_backend().expect("a usable GPU");
         midnight_bls12_381_cuda::settle_calibration();
         // The smallest domain whose extension the routing sends to the GPU
         // (in Auto mode too), with room for the table.
@@ -1252,7 +1260,7 @@ mod numerator_tests {
                     #[cfg(feature = "circuit-params")]
                     (),
                 );
-                should_use_gpu_ntt(domain.extended_len())
+                backend::should_use_gpu_ntt(domain.extended_len()).expect("a usable GPU")
             })
             .unwrap();
         let circuit = Mix { rows: (1 << k) / 2 };
@@ -1290,11 +1298,10 @@ mod numerator_tests {
         )
         .expect("compute_trace");
 
-        let (fallbacks, evals) = (
-            gpu_fallback_count(),
-            gpu_op_count(backend::line_id(), OpKind::GraphEval),
-        );
-        let gpu = try_compute_nu_poly(&pk, &trace).expect("the GPU path applies");
+        let evals = gpu_op_count(backend::line_id(), OpKind::GraphEval);
+        let gpu = try_compute_nu_poly(&pk, &trace)
+            .expect("the GPU numerator")
+            .expect("the GPU path applies");
         assert_eq!(
             gpu_op_count(backend::line_id(), OpKind::GraphEval) - evals,
             1,
@@ -1310,12 +1317,9 @@ mod numerator_tests {
             format!("{:?}", pk.gpu_columns),
             "KeyColumns { cached: true }"
         );
-        let again = try_compute_nu_poly(&pk, &trace).expect("the GPU path applies");
+        let again = try_compute_nu_poly(&pk, &trace)
+            .expect("the GPU numerator")
+            .expect("the GPU path applies");
         assert!(again[..] == cpu[..], "the second GPU numerator differs");
-        assert_eq!(
-            gpu_fallback_count(),
-            fallbacks,
-            "GPU work fell back to the CPU"
-        );
     }
 }

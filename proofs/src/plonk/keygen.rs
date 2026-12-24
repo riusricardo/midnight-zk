@@ -234,6 +234,20 @@ where
     PCS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {
+    super::error::returning_gpu_failures(|| keygen_vk_with_k_impl(params, circuit, k))
+}
+
+/// [`keygen_vk_with_k`], whose GPU operations leave on a failure.
+fn keygen_vk_with_k_impl<F, PCS, ConcreteCircuit>(
+    params: &PCS::Parameters,
+    circuit: &ConcreteCircuit,
+    k: u32,
+) -> Result<VerifyingKey<F, PCS>, Error>
+where
+    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64> + Ord,
+    PCS: PolynomialCommitmentScheme<F>,
+    ConcreteCircuit: Circuit<F>,
+{
     let max_k = PCS::max_k(params);
     if max_k < k {
         return Err(Error::NotEnoughRowsAvailable { current_k: max_k });
@@ -283,6 +297,19 @@ where
 
 /// Generate a `ProvingKey` from a `VerifyingKey` and an instance of `Circuit`.
 pub fn keygen_pk<F, PCS, ConcreteCircuit>(
+    vk: VerifyingKey<F, PCS>,
+    circuit: &ConcreteCircuit,
+) -> Result<ProvingKey<F, PCS>, Error>
+where
+    F: PrimeField,
+    PCS: PolynomialCommitmentScheme<F>,
+    ConcreteCircuit: Circuit<F>,
+{
+    super::error::returning_gpu_failures(|| keygen_pk_impl(vk, circuit))
+}
+
+/// [`keygen_pk`], whose GPU operations leave on a failure.
+fn keygen_pk_impl<F, PCS, ConcreteCircuit>(
     vk: VerifyingKey<F, PCS>,
     circuit: &ConcreteCircuit,
 ) -> Result<ProvingKey<F, PCS>, Error>
