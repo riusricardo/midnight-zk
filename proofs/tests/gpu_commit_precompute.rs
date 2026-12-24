@@ -7,7 +7,7 @@
 //! and run on the GPU. The factor is read once per process, hence a binary of
 //! its own that sets it first.
 //!
-//!   ICICLE_BACKEND_INSTALL_DIR=<install> MIDNIGHT_GPU_STRICT=1 \
+//!   ICICLE_BACKEND_INSTALL_DIR=<install> \
 //!     cargo test --release --features gpu --test gpu_commit_precompute
 #![cfg(feature = "gpu")]
 
@@ -31,7 +31,7 @@ use rand_chacha::ChaCha8Rng;
 #[test]
 fn precomputed_bases_commit_as_blst() {
     std::env::set_var("MIDNIGHT_MSM_PRECOMPUTE", "2");
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     assert_eq!(
         msm_precompute_factor(),
         2,

@@ -41,6 +41,9 @@ pub enum Error {
     /// Multiopen argument only supports a single query to the same (commitment,
     /// opening) pair.
     DuplicatedQuery,
+    /// A GPU operation failed (see `plonk::Error::Gpu`).
+    #[cfg(feature = "gpu")]
+    Gpu(crate::gpu_accel::GpuFailure),
 }
 
 /// The representation with which a polynomial is encoded.

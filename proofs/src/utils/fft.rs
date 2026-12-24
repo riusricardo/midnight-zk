@@ -6,17 +6,16 @@
 
 //! GPU-aware FFT operations
 //!
-//! This module provides FFT operations that automatically use GPU acceleration
-//! when available for supported field types (specifically BLS12-381 scalar
-//! `Fq`).
+//! The transforms of the BLS12-381 scalar field `Fq` run on the device the
+//! routing names (`dispatch_ntt_inplace` of `gpu_accel`):
+//! - another field always takes the CPU transform (it has no GPU path);
+//! - `Fq` follows the routing rule (`MIDNIGHT_DEVICE` and the calibrated NTT
+//!   crossover).
 //!
-//! # Architecture
-//!
-//! The module uses the `dispatch_ntt_inplace` helper from `gpu_accel` to
-//! automatically route to GPU or CPU based on:
-//! - Field type (only `Fq` is GPU-accelerated)
-//! - The routing rule (`MIDNIGHT_DEVICE`, the calibrated NTT crossover, and
-//!   whether the GPU can be used)
+//! A transform routed to the GPU completes there or fails the proof: these
+//! functions return nothing, so the failure leaves through
+//! [`crate::gpu_accel::fail`] and the prover's public entries return it. The
+//! CPU transform never runs in the GPU's place.
 //!
 //! # Usage
 //!
@@ -31,12 +30,12 @@
 use ff::PrimeField;
 
 #[cfg(feature = "gpu")]
-use crate::gpu_accel::dispatch_ntt_inplace;
+use crate::gpu_accel::{dispatch_ntt_inplace, fail};
 
 /// Perform forward FFT (coefficients -> evaluations)
 ///
 /// This is a drop-in replacement for `midnight_curves::fft::best_fft` that
-/// automatically uses GPU when beneficial for `Fq`.
+/// runs `Fq` transforms on the device the routing names (the module doc).
 ///
 /// # Arguments
 /// * `a` - Input/output slice (modified in-place)
@@ -46,15 +45,13 @@ use crate::gpu_accel::dispatch_ntt_inplace;
 pub fn best_fft<F: PrimeField + 'static>(a: &mut [F], omega: F, log_n: u32) {
     #[cfg(feature = "gpu")]
     {
-        // Use the dispatch helper - it handles type checking and GPU/CPU routing
         let used_gpu = dispatch_ntt_inplace(
             a,
-            |fq_slice| {
-                crate::gpu_accel::backend::ntt::forward_ntt_inplace_auto(fq_slice)
-                    .map_err(|e| e.to_string())
-            },
+            crate::gpu_accel::backend::ntt::forward_ntt_inplace_auto,
+            // cpu: routed
             |data| midnight_curves::fft::best_fft(data, omega, log_n),
-        );
+        )
+        .unwrap_or_else(|e| fail(e));
 
         if used_gpu {
             #[cfg(feature = "trace-fft")]
@@ -63,9 +60,9 @@ pub fn best_fft<F: PrimeField + 'static>(a: &mut [F], omega: F, log_n: u32) {
         }
     }
 
-    // CPU fallback (or non-GPU build)
+    // A build without `gpu`
     #[cfg(not(feature = "gpu"))]
-    midnight_curves::fft::best_fft(a, omega, log_n);
+    midnight_curves::fft::best_fft(a, omega, log_n); // cpu: no-gpu build
 }
 
 /// Perform inverse FFT (evaluations -> coefficients)
@@ -82,16 +79,12 @@ pub fn best_fft<F: PrimeField + 'static>(a: &mut [F], omega: F, log_n: u32) {
 pub fn ifft<F: PrimeField + 'static>(a: &mut [F], omega_inv: F, log_n: u32, divisor: F) {
     #[cfg(feature = "gpu")]
     {
-        // Use the dispatch helper for inverse NTT
-        // Note: ICICLE's inverse NTT already includes the 1/n scaling
+        // The GPU's inverse NTT includes the 1/n scaling.
         let used_gpu = dispatch_ntt_inplace(
             a,
-            |fq_slice| {
-                crate::gpu_accel::backend::ntt::inverse_ntt_inplace_auto(fq_slice)
-                    .map_err(|e| e.to_string())
-            },
+            crate::gpu_accel::backend::ntt::inverse_ntt_inplace_auto,
             |data| {
-                // CPU path: do FFT then apply divisor
+                // cpu: routed
                 midnight_curves::fft::best_fft(data, omega_inv, log_n);
                 use super::arithmetic::parallelize;
                 parallelize(data, |chunk, _| {
@@ -100,7 +93,8 @@ pub fn ifft<F: PrimeField + 'static>(a: &mut [F], omega_inv: F, log_n: u32, divi
                     }
                 });
             },
-        );
+        )
+        .unwrap_or_else(|e| fail(e));
 
         if used_gpu {
             #[cfg(feature = "trace-fft")]
@@ -109,10 +103,10 @@ pub fn ifft<F: PrimeField + 'static>(a: &mut [F], omega_inv: F, log_n: u32, divi
         }
     }
 
-    // CPU fallback (or non-GPU build)
+    // A build without `gpu`
     #[cfg(not(feature = "gpu"))]
     {
-        midnight_curves::fft::best_fft(a, omega_inv, log_n);
+        midnight_curves::fft::best_fft(a, omega_inv, log_n); // cpu: no-gpu build
 
         // Apply divisor
         use super::arithmetic::parallelize;

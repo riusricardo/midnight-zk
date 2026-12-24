@@ -12,7 +12,10 @@ use ff::Field;
 use group::{prime::PrimeCurveAffine, Curve, Group};
 use midnight_curves::{Fq as Scalar, G1Affine, G1Projective};
 use midnight_proofs::gpu_accel::{
-    backend::{self, diag::OpKind},
+    backend::{
+        self,
+        diag::{gpu_op_count, OpKind},
+    },
     GpuMsmContext,
 };
 use rand::SeedableRng;
@@ -20,7 +23,7 @@ use rand_chacha::ChaCha8Rng;
 
 #[test]
 fn test_gpu_msm_small() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     // Small MSM: 1024 points
     let size = 1024;
     test_msm_with_size(size);
@@ -28,7 +31,7 @@ fn test_gpu_msm_small() {
 
 #[test]
 fn test_gpu_msm_k14() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     // K=14: 16384 points
     let size = 16384;
     test_msm_with_size(size);
@@ -36,7 +39,7 @@ fn test_gpu_msm_k14() {
 
 #[test]
 fn test_gpu_msm_k16() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     // K=16: 65536 points
     let size = 65536;
     test_msm_with_size(size);
@@ -70,7 +73,7 @@ fn test_msm_with_size(size: usize) {
 /// size the routing sends to the GPU, and gives `best_fft`'s result.
 #[test]
 fn test_gpu_ntt_counted_on_this_forks_line() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k = gpu_ntt_k(14);
     let n = 1usize << k;
     let mut data: Vec<Scalar> = (0..n).map(|i| Scalar::from(i as u64 + 1)).collect();
@@ -87,18 +90,25 @@ fn test_gpu_ntt_counted_on_this_forks_line() {
 }
 
 /// The start-up entry (`init_gpu_backend`, which the ledger calls before a
-/// proof server serves) loads the backend, warms the GPU up with an MSM on this
-/// fork's line and reports the warm-up.
+/// proof server serves) answers once per process: `gpu_test()` already ran
+/// it, with its warm-up MSM on this fork's line, so here it only repeats its
+/// answer and launches nothing.
 #[test]
-fn test_init_gpu_backend_warms_the_gpu_up() {
-    let Some(_gpu) = gpu_test() else { return };
-    let warmup = expect_gpu_ops(&[OpKind::Msm], midnight_proofs::init_gpu_backend);
-    assert!(warmup.is_some(), "init_gpu_backend reported no warm-up");
+fn test_init_gpu_backend_answers_once() {
+    let _gpu = gpu_test();
+    let line = backend::line_id();
+    let launches = gpu_op_count(line, OpKind::Msm);
+    assert!(
+        launches > 0,
+        "the start-up warmed nothing up on line {line}"
+    );
+    midnight_proofs::init_gpu_backend().expect("a usable GPU");
+    assert_eq!(gpu_op_count(line, OpKind::Msm), launches);
 }
 
 #[test]
 fn test_gpu_msm_simple_identity() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     // Simple test: MSM with scalar=1 and generator should return n * G
     let generator = G1Affine::generator();
     let n = 1024;

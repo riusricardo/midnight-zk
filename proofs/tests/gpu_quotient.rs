@@ -7,8 +7,12 @@
 //! the verifier's pairing computed with BLST alone: a wrong numerator gives a
 //! quotient the verifier rejects.
 //!
-//!   ICICLE_BACKEND_INSTALL_DIR=<install> MIDNIGHT_GPU_STRICT=1 \
+//!   ICICLE_BACKEND_INSTALL_DIR=<install> \
 //!     cargo test --release --features gpu --test gpu_quotient
+//!
+//! One more test, ignored without a fault-injection build of the backend
+//! libraries, fails the CUDA calls of key generation and of a proof one at a
+//! time: each failure must be returned as the GPU failure it is.
 #![cfg(feature = "gpu")]
 
 mod common;
@@ -18,14 +22,17 @@ use common::{expect_gpu_ops, gpu_ntt_k, gpu_test, Verdict};
 use midnight_curves::{Bls12, Fq, G1Projective};
 use midnight_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
-    gpu_accel::backend::diag::OpKind,
+    gpu_accel::{
+        backend::diag::{release_failure_count, OpKind},
+        catch, ErrorKind,
+    },
     plonk::{
         create_proof, keygen_pk, keygen_vk_with_k, prepare, Advice, Circuit, Column,
         ConstraintSystem, Constraints, Error, Expression, Selector, TableColumn,
     },
     poly::{
         kzg::{params::ParamsKZG, KZGCommitmentScheme},
-        Rotation,
+        EvaluationDomain, Rotation,
     },
     transcript::{CircuitTranscript, Transcript},
 };
@@ -222,8 +229,8 @@ fn permutation_sets(cs: &ConstraintSystem<Fq>) -> (usize, bool) {
 /// with BLST; returns the shape's permutation sets for the caller's claim.
 fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(
     circuits: usize,
-) -> Option<(usize, bool)> {
-    let _gpu = gpu_test()?;
+) -> (usize, bool) {
+    let _gpu = gpu_test();
     let k = gpu_ntt_k(10);
     let rows = 1usize << (k - 1);
     let params = ParamsKZG::<Bls12>::unsafe_setup(k, ChaCha8Rng::seed_from_u64(1));
@@ -277,38 +284,205 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(
         prepare::<Fq, Scheme, _>(vk, &committed, &instances, &mut transcript),
     );
     assert_eq!(verdict, Verdict::Accepted, "the proof");
-    Some(permutation_sets(cs))
+    permutation_sets(cs)
 }
 
 #[test]
 fn gates_only() {
-    if let Some(sets) = prove_shape::<0, 0, 0>(1) {
-        assert_eq!(sets, (0, false));
-    }
+    assert_eq!(prove_shape::<0, 0, 0>(1), (0, false));
 }
 
 #[test]
 fn one_equality_column_and_a_lookup() {
-    if let Some(sets) = prove_shape::<1, 1, 0>(1) {
-        assert_eq!(sets.0, 1);
-    }
+    assert_eq!(prove_shape::<1, 1, 0>(1).0, 1);
 }
 
 #[test]
 fn one_permutation_set_two_lookups_two_trashcans() {
-    if let Some(sets) = prove_shape::<2, 2, 2>(1) {
-        assert_eq!(sets.0, 1);
-    }
+    assert_eq!(prove_shape::<2, 2, 2>(1).0, 1);
 }
 
 #[test]
 fn several_permutation_sets_the_last_partial() {
-    if let Some((sets, partial)) = prove_shape::<7, 1, 1>(1) {
-        assert!(sets >= 2 && partial, "{sets} sets, last partial: {partial}");
-    }
+    let (sets, partial) = prove_shape::<7, 1, 1>(1);
+    assert!(sets >= 2 && partial, "{sets} sets, last partial: {partial}");
 }
 
 #[test]
 fn two_circuits_in_one_proof() {
     prove_shape::<3, 1, 1>(2);
+}
+
+/// The CUDA errors a sweep injects, with whether the proof's failure must be
+/// of the kind `OutOfDeviceMemory`: `cudaErrorMemoryAllocation` and an error
+/// no entry knows.
+const INJECTED: [(i32, bool); 2] = [(2, true), (999, false)];
+
+/// Fails, one at a time, CUDA calls that `run` makes in each backend library
+/// (every `stride`-th call, so that the sweep ends; the first calls all), and
+/// requires of every run in which a call failed that it returns the GPU
+/// failure, of the injected class, and never a result: nothing is computed on
+/// the CPU in the failed operation's place. The class: an unknown error is
+/// `Other`, and out of memory is `OutOfDeviceMemory` from the field and curve
+/// libraries and from the device library's allocations (its copies and waits
+/// answer failure only, which is `Other`). One failure a run survives: a
+/// release of device memory in a destructor, after the values were read back;
+/// the backend counts it (`release_failure_count`) and logs it, and the run's
+/// result must pass `accept`. The run after a failed call, with nothing
+/// injected, must succeed and pass `accept`, and leave each library holding
+/// the device allocations it held before. `GPU_FAULT_SWEEP=all` fails every
+/// call instead of a sample.
+fn fault_sweep<T>(what: &str, run: impl Fn() -> Result<T, Error>, accept: impl Fn(&T)) {
+    let libraries = common::fault::libraries();
+    let disarm = || {
+        for library in &libraries {
+            library.arm(0, 0);
+        }
+    };
+    // Twice: the first run fills the caches (bases, key columns).
+    for _ in 0..2 {
+        disarm();
+        accept(&run().unwrap_or_else(|e| panic!("{what}: the reference run failed: {e}")));
+    }
+    let calls: Vec<_> = libraries.iter().map(|l| l.arm(0, 0)).collect();
+    let held: Vec<_> = libraries.iter().map(|l| l.live()).collect();
+    let mut failures = Vec::new();
+    let (mut injected, mut releases) = (0usize, 0usize);
+    let every_call = std::env::var("GPU_FAULT_SWEEP").is_ok_and(|v| v == "all");
+    for (library, &calls) in libraries.iter().zip(&calls) {
+        let stride = if every_call { 1 } else { (calls / 48).max(1) };
+        let mut n = 1;
+        while n <= calls {
+            for (code, out_of_memory) in INJECTED {
+                disarm();
+                library.arm(n, code);
+                let released = release_failure_count();
+                let got = run();
+                let fired = library.arm(0, 0) >= n;
+                let at = format!(
+                    "{what}: call {n} of {calls} of the {} library, CUDA error {code}",
+                    library.name
+                );
+                match (fired, got) {
+                    (true, Err(Error::Gpu(failure))) => {
+                        injected += 1;
+                        let kind = failure.kind();
+                        let class_kept = match (out_of_memory, kind) {
+                            (true, ErrorKind::OutOfDeviceMemory) | (false, ErrorKind::Other) => {
+                                true
+                            }
+                            (true, ErrorKind::Other) => library.name == "device",
+                            _ => false,
+                        };
+                        if !class_kept {
+                            failures.push(format!("{at}: reported as {kind:?} ({failure})"));
+                        }
+                    }
+                    (true, Ok(out)) if release_failure_count() > released => {
+                        releases += 1;
+                        accept(&out);
+                    }
+                    (true, Ok(_)) => {
+                        failures.push(format!("{at}: the call failed and the run succeeded"))
+                    }
+                    (true, Err(e)) => failures.push(format!("{at}: not a GPU failure: {e}")),
+                    (false, Ok(out)) => accept(&out),
+                    (false, Err(e)) => {
+                        failures.push(format!("{at}: nothing was injected, yet: {e}"))
+                    }
+                }
+                match run() {
+                    Ok(out) => accept(&out),
+                    Err(e) => failures.push(format!("{at}: the next run failed: {e}")),
+                }
+                let now: Vec<_> = libraries.iter().map(|l| l.live()).collect();
+                if now != held {
+                    failures.push(format!(
+                        "{at}: device allocations {held:?} before, {now:?} after"
+                    ));
+                }
+            }
+            n += if n < 16 { 1 } else { stride };
+        }
+    }
+    disarm();
+    println!(
+        "[fault-sweep] {what}: CUDA calls per run {calls:?} (device, field, curve), {injected} failed runs, {releases} failed releases survived"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(injected > 0, "{what}: no call was failed");
+}
+
+/// The execution rule under failure, for key generation, for a proof of the
+/// shape with every argument (permutation, lookups, trashcans) and for the
+/// domain's forward and inverse transforms: see [`fault_sweep`]. Needs a
+/// FAULT_INJECTION build of the backend libraries and forced GPU mode (in Auto
+/// a size below the crossover is not routed):
+///
+///   ICICLE_BACKEND_INSTALL_DIR=<fault build> MIDNIGHT_DEVICE=gpu \
+///     cargo test --release --features gpu --test gpu_quotient -- --ignored
+#[test]
+#[ignore = "needs a FAULT_INJECTION build of the backend libraries"]
+fn a_failed_gpu_call_fails_the_proof_and_the_next_proof_succeeds() {
+    let _gpu = gpu_test();
+    let k = gpu_ntt_k(10);
+    let rows = 1usize << (k - 1);
+    let params = ParamsKZG::<Bls12>::unsafe_setup(k, ChaCha8Rng::seed_from_u64(1));
+    let shape = ShapeCircuit::<2, 2, 2> { rows, offset: 3 };
+    let keygen = || {
+        let vk = keygen_vk_with_k::<_, Scheme, _>(&params, &shape, k)?;
+        keygen_pk(vk, &shape)
+    };
+    let pk = keygen().expect("keygen");
+    let vk = pk.get_vk();
+    let reference = format!("{:?}", vk);
+    fault_sweep("keygen", keygen, |pk| {
+        assert_eq!(format!("{:?}", pk.get_vk()), reference, "the verifying key")
+    });
+
+    let public = [Fq::from(shape.x(0, 0))];
+    let instances: &[&[&[Fq]]] = &[&[&public]];
+    let committed: [&[G1Projective]; 1] = [&[]];
+    let prove = || {
+        let mut transcript = CircuitTranscript::<Blake2bState>::init();
+        create_proof::<Fq, Scheme, _, _>(
+            &params,
+            &pk,
+            std::slice::from_ref(&shape),
+            0,
+            instances,
+            &mut transcript,
+            ChaCha8Rng::seed_from_u64(2),
+        )?;
+        Ok(transcript.finalize())
+    };
+    fault_sweep("create_proof", prove, |proof| {
+        let mut transcript = CircuitTranscript::<Blake2bState>::init_from_bytes(proof);
+        let prepared = prepare::<Fq, Scheme, _>(vk, &committed, instances, &mut transcript);
+        assert_eq!(
+            Verdict::of(&params, prepared),
+            Verdict::Accepted,
+            "the proof"
+        );
+    });
+
+    // The transforms a caller reaches outside a proof leave through the same
+    // unwind; `catch` is what a public entry does with it.
+    let domain = EvaluationDomain::<Fq>::new(1, k);
+    let coeffs: Vec<Fq> = (0..1u64 << k).map(|i| Fq::from(i * i + 7)).collect();
+    let round_trip = || {
+        catch(|| {
+            let evals = domain.coeff_to_lagrange(domain.coeff_from_vec(coeffs.clone()));
+            domain.lagrange_to_coeff(evals).to_vec()
+        })
+        .map_err(Error::Gpu)
+    };
+    fault_sweep("the domain's transforms", round_trip, |back| {
+        assert_eq!(back, &coeffs, "the forward transform and its inverse")
+    });
 }

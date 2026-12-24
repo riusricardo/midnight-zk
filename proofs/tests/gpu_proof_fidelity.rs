@@ -43,7 +43,7 @@
 //!
 //!   MIDNIGHT_DEVICE=cpu FIDELITY_DUMP=/tmp/cpu.bin \
 //!     cargo test --release --features gpu --test gpu_proof_fidelity --
-//! --nocapture   MIDNIGHT_DEVICE=gpu MIDNIGHT_GPU_STRICT=1
+//! --nocapture   MIDNIGHT_DEVICE=gpu
 //! FIDELITY_EXPECT=/tmp/cpu.bin \     cargo test --release --features gpu
 //! --test gpu_proof_fidelity -- --nocapture
 //!
@@ -53,11 +53,11 @@
 //! transcript starts with the vk hash, so different fixed commitments would
 //! change every challenge.
 //!
-//! Under `MIDNIGHT_GPU_STRICT=1` (how every gate runs) with the GPU in use, the
-//! proof must also have run on it: this fork's backend line launched MSMs and
-//! NTTs and nothing fell back (op counters). Without strict mode the bytes are
-//! checked whichever device ran, so a GPU that fails falls back to the CPU and
-//! the CPU's bytes are checked.
+//! Where the routing sends the proof's operations to the GPU (forced GPU
+//! mode, and Auto when the circuit reaches both crossovers), the proof must
+//! also have run on it: this fork's backend line launched MSMs and NTTs (op
+//! counters). A device mode that needs a GPU it cannot use fails the test; only
+//! `MIDNIGHT_DEVICE=cpu` proves on the CPU.
 
 #![cfg(feature = "committed-instances")]
 
@@ -337,11 +337,12 @@ fn gpu_proof_bytes_match_cpu() {
     #[cfg(feature = "gpu")]
     let (gpu_msm, on_gpu) = {
         use midnight_bls12_381_cuda::{
-            config::{device_type, gpu_strict, DeviceType},
+            config::{device_type, DeviceType},
             min_gpu_size, min_ntt_gpu_size,
         };
         let mode = device_type();
-        let gpu_msm = midnight_bls12_381_cuda::should_use_gpu(1 << K);
+        let gpu_msm = midnight_bls12_381_cuda::should_use_gpu(1 << K)
+            .expect("the device mode needs a GPU that cannot be used");
         if mode == DeviceType::Gpu {
             assert!(
                 midnight_bls12_381_cuda::is_gpu_available(),
@@ -354,13 +355,13 @@ fn gpu_proof_bytes_match_cpu() {
                 "MIDNIGHT_DEVICE=cpu must keep every MSM on the CPU"
             );
         }
-        // Under strict mode the proof must run on the GPU: in forced GPU mode always,
-        // in Auto mode when K reaches both crossovers (the routing rule,
-        // written out).
+        // The proof must run on the GPU in forced GPU mode always, and in
+        // Auto mode when K reaches both crossovers (the routing rule, written
+        // out).
         let routed = mode == DeviceType::Gpu
             || (mode == DeviceType::Auto
                 && (1usize << K) >= min_gpu_size().max(min_ntt_gpu_size()));
-        (gpu_msm, gpu_strict() && routed)
+        (gpu_msm, routed)
     };
     #[cfg(not(feature = "gpu"))]
     let gpu_msm = false;
@@ -403,14 +404,9 @@ fn gpu_proof_bytes_match_cpu() {
     proved.expect("create_proof");
     let proof = transcript.finalize();
 
-    #[cfg(feature = "gpu")]
-    let gpu_fallbacks = midnight_bls12_381_cuda::config::gpu_fallback_count();
-    #[cfg(not(feature = "gpu"))]
-    let gpu_fallbacks = 0;
     let digest = blake2b_simd::Params::new().hash_length(16).hash(&proof);
     println!(
-        "MIDNIGHT_DEVICE={device} gpu_msm(2^{K})={gpu_msm} gpu_fallbacks={gpu_fallbacks} \
-         proof_len={} blake2b-128={}",
+        "MIDNIGHT_DEVICE={device} gpu_msm(2^{K})={gpu_msm} proof_len={} blake2b-128={}",
         proof.len(),
         digest.to_hex(),
     );
@@ -485,18 +481,4 @@ fn gpu_proof_bytes_match_cpu() {
         "the proof is not the upstream CPU prover's; if the upstream prover changed, update \
          EXPECTED_DIGEST"
     );
-
-    // A forced-GPU run must really have run on the GPU. (Under MIDNIGHT_GPU_STRICT
-    // a fallback already panicked; without it, the bytes above must still
-    // match.)
-    #[cfg(feature = "gpu")]
-    if midnight_bls12_381_cuda::config::device_type()
-        == midnight_bls12_381_cuda::config::DeviceType::Gpu
-    {
-        assert_eq!(
-            midnight_bls12_381_cuda::config::gpu_fallback_count(),
-            0,
-            "a GPU operation failed and fell back to CPU"
-        );
-    }
 }

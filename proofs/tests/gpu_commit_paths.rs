@@ -12,7 +12,7 @@
 //! forced GPU mode on the GPU. Parameters downsized after a GPU commitment
 //! commit with the smaller domain's bases.
 //!
-//!   ICICLE_BACKEND_INSTALL_DIR=<install> MIDNIGHT_GPU_STRICT=1 \
+//!   ICICLE_BACKEND_INSTALL_DIR=<install> \
 //!     cargo test --release --features gpu --test gpu_commit_paths
 #![cfg(feature = "gpu")]
 
@@ -20,7 +20,7 @@ mod common;
 
 use common::{blst_commit_coeffs, blst_commit_lagrange, gpu_msm_k, gpu_test};
 use ff::Field;
-use midnight_bls12_381_cuda::config::{device_type, gpu_fallback_count, DeviceType};
+use midnight_bls12_381_cuda::config::{device_type, DeviceType};
 use midnight_curves::{Bls12, Fq, G1Projective};
 use midnight_proofs::{
     gpu_accel::backend::{
@@ -44,14 +44,13 @@ fn gpu_msms() -> u64 {
 
 #[test]
 fn commitments_equal_blst_on_every_path() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     // One above the MSM crossover, so half the domain still goes to the GPU in Auto
     // mode.
     let k = gpu_msm_k(12) + 1;
     let mut rng = ChaCha8Rng::seed_from_u64(11);
     let params = ParamsKZG::<Bls12>::unsafe_setup(k, &mut rng);
     let domain = EvaluationDomain::<Fq>::new(1, k);
-    let fallbacks = gpu_fallback_count();
 
     let polys: Vec<Polynomial<Fq, LagrangeCoeff>> = (0..BATCH)
         .map(|_| {
@@ -167,11 +166,6 @@ fn commitments_equal_blst_on_every_path() {
         routed(BATCH as u64),
         "a batch of 2^{log} values each"
     );
-    assert_eq!(
-        gpu_fallback_count(),
-        fallbacks,
-        "GPU work fell back to the CPU"
-    );
 }
 
 /// Downsizing parameters re-derives the Lagrange bases for the smaller domain
@@ -179,7 +173,7 @@ fn commitments_equal_blst_on_every_path() {
 /// commitment after it uses the bases of parameters set up at the smaller size.
 #[test]
 fn a_commitment_after_downsizing_uses_the_smaller_domain() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k = gpu_msm_k(12) + 1;
     let mut params = ParamsKZG::<Bls12>::unsafe_setup(k, ChaCha8Rng::seed_from_u64(12));
     let smaller = ParamsKZG::<Bls12>::unsafe_setup(k - 1, ChaCha8Rng::seed_from_u64(12));
