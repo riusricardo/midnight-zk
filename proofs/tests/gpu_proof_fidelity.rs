@@ -322,7 +322,13 @@ fn gpu_proof_bytes_match_cpu() {
     let proof = if on_gpu {
         use midnight_proofs::gpu_accel::backend::diag::OpKind;
         let _gpu = common::gpu_test();
-        common::expect_gpu_ops(&[OpKind::Msm, OpKind::Ntt, OpKind::GraphEval], prove)
+        let proof = common::expect_gpu_ops(&[OpKind::Msm, OpKind::Ntt, OpKind::GraphEval], prove);
+        // The same bytes whatever memory the quotient gets.
+        let cosets = 1 << (pk.get_vk().get_domain().extended_k() - K);
+        common::down_to_cosets(1, cosets, |memory| {
+            assert!(prove() == proof, "{memory}: the proof differs")
+        });
+        proof
     } else {
         prove()
     };

@@ -10,7 +10,10 @@
 //! the key ([`KeyColumns`], in the backend's cache of key columns), and the
 //! proof's own columns (advice, instance, and the phase-1 and phase-2
 //! polynomials the program reads) are moved into the extended coset on the
-//! device from their coefficients.
+//! device from their coefficients. When the device cannot be given the memory
+//! of the extended domain, the backend evaluates the same program one coset of
+//! the circuit's own domain at a time, from the columns' coefficients
+//! (`backend::quotient`): the values are the same.
 //!
 //! Field arithmetic is exact, so each row's value equals the CPU path's
 //! (`Evaluator::evaluate_numerator`) bit for bit even where the program groups
@@ -23,7 +26,7 @@
 //! not express, a device without the memory and any failed GPU call are errors
 //! ([`GpuFailure`]), never a reason to compute it on the CPU.
 
-use std::sync::Arc;
+use std::sync::OnceLock;
 
 use ff::{Field, PrimeField};
 
@@ -38,20 +41,16 @@ use crate::{
         backend::{
             self,
             curves::Fq,
-            graph_eval::{
-                self as ge, Calc, Column, GraphProgram, Limbs, MixedColumns, Src, op, src,
-            },
+            graph_eval::{self as ge, Calc, GraphProgram, Limbs, Src, op, src},
+            quotient::{Quotient, QuotientColumn, QuotientColumns, QuotientKey, evaluate},
         },
         is_fq, try_as_fq_slice, try_as_fq_slice_mut,
     },
     poly::{
-        Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, PolynomialLabel,
+        Coeff, ExtendedLagrangeCoeff, Polynomial, PolynomialLabel,
         commitment::PolynomialCommitmentScheme,
     },
 };
-
-/// Device memory kept free beyond the estimate of a proof's needs.
-const MEMORY_MARGIN: u64 = 128 << 20;
 
 /// Builds a straight-line program in the kernel's encoding.
 #[derive(Default)]
@@ -299,26 +298,34 @@ fn allocate_slots(calcs: &mut [Calc], parts: &mut [Src], num_intermediates: u32)
     slots
 }
 
-/// A proving key's place in the backend's cache of key columns: its
-/// extended-domain columns (fixed cosets, permutation cosets, l0, l_last,
-/// l_active_row) are uploaded by the first proof that needs them and read on
-/// the device by every later proof with the key, while the cache holds them.
-/// The cache keeps them within its budget (`MIDNIGHT_GPU_KEY_CACHE_MB`) and
-/// the device's memory, and gives the least recently used set back when
-/// another key or an operation needs the room; a key whose columns are not
-/// cached is read from the host by each proof. Dropping the key removes its
-/// set.
+/// What a proving key keeps for the GPU's quotient: its place in the backend's
+/// cache of key columns, and the coefficients of its Lagrange selectors, which
+/// the key holds on the extended domain only.
+///
+/// The first proof that needs the key's columns on the device uploads them, on
+/// the extended domain or, when the quotient runs coset by coset, as
+/// coefficients; every later proof with the key reads them there, while the
+/// cache holds them. The cache keeps them within its budget
+/// (`MIDNIGHT_GPU_KEY_CACHE_MB`) and the device's memory, and gives the least
+/// recently used set back when another key or an operation needs the room; a
+/// key whose columns are not cached is read from the host by each proof.
+/// Dropping the key removes its set.
 #[derive(Default)]
-pub(crate) struct KeyColumns(ge::KeySlot);
+pub(crate) struct KeyColumns {
+    slot: ge::KeySlot,
+    /// l0, l_last and l_active_row as coefficients, made when a quotient first
+    /// runs coset by coset.
+    selectors: OnceLock<[Vec<Fq>; 3]>,
+}
 
 impl std::fmt::Debug for KeyColumns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeyColumns").field("cached", &self.0.is_cached()).finish()
+        f.debug_struct("KeyColumns").field("cached", &self.slot.is_cached()).finish()
     }
 }
 
-/// The key's host columns in device order: fixed cosets, permutation cosets,
-/// l0, l_last, l_active_row.
+/// The key's columns on the extended domain in their device order: fixed
+/// cosets, permutation cosets, l0, l_last, l_active_row.
 fn key_host_columns<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, PCS>,
 ) -> Vec<&[Fq]> {
@@ -330,18 +337,40 @@ fn key_host_columns<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
         .collect()
 }
 
-/// The key's device columns, from the backend's cache or uploaded into it:
-/// `None` when the cache cannot hold them (each proof then uploads the key's
-/// columns it reads from the host, a decision made before any GPU call). An
-/// upload that fails is the proof's failure.
-fn key_columns<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
+/// The coefficients of the columns of [`key_host_columns`], in its order.
+fn key_coefficients<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, PCS>,
-) -> Result<Option<Arc<ge::CachedColumns>>, GpuFailure> {
-    let host = key_host_columns(pk);
-    let bytes = ge::device_bytes(pk.vk.domain.extended_len(), host.len());
-    Ok(ge::cached_columns(&pk.gpu_columns.0, bytes, || {
-        ge::upload_columns(&host)
-    })?)
+) -> Vec<&[Fq]> {
+    let selectors = pk.gpu_columns.selectors.get_or_init(|| {
+        // As `compute_lagrange_polys` defines them on the circuit's rows: row
+        // 0, the row before the blinding factors, and every row before that.
+        let n = pk.vk.domain.n as usize;
+        let last = n - pk.vk.cs.blinding_factors() - 1;
+        [0..1, last..last + 1, 0..last].map(|rows| {
+            let mut values = pk.vk.domain.empty_lagrange();
+            values[..][rows].fill(F::ONE);
+            fq(&pk.fft_domain.lagrange_to_coeff(values)[..]).to_vec()
+        })
+    });
+    let fixed = (0..pk.fixed_cosets.len()).map(PolynomialLabel::Fixed);
+    let sigmas = (0..pk.sigmas.cosets.len()).map(PolynomialLabel::PermutationFixed);
+    fixed
+        .chain(sigmas)
+        .map(|label| {
+            let poly = pk.phase0_polys.poly(&label);
+            fq(&poly.expect("the key's group holds its fixed columns")[..])
+        })
+        .chain(selectors.iter().map(|s| &s[..]))
+        .collect()
+}
+
+/// A polynomial of the proof as a column of the quotient's program: `None`
+/// when the program does not read it.
+fn proof_column<F: PrimeField>(
+    used: bool,
+    poly: &Polynomial<F, Coeff>,
+) -> Option<QuotientColumn<'_>> {
+    used.then(|| QuotientColumn::Proof(fq(&poly[..])))
 }
 
 /// `F` viewed as `Fq` (the caller checked that `F` is `Fq`).
@@ -389,10 +418,13 @@ impl Layout {
 
 /// Compiles the quotient-numerator iteration (as `evaluate_numerator` runs it
 /// on the extended domain) into a program over the kernel's sources: custom
-/// gates, permutation, LogUp lookups, trash, in that order.
+/// gates, permutation, LogUp lookups, trash, in that order. The program's
+/// points are `shift * X`: `shift` is the domain's coset generator on the
+/// extended domain, and one coset's shift when the rows are that coset's.
+/// It appears in the program's constants only.
 fn build_program<F: PrimeField>(
     evaluator: &Evaluator<F>,
-    domain: &EvaluationDomain<F>,
+    shift: Fq,
     cs: &ConstraintSystem<F>,
     beta: F,
     n_pk: usize,
@@ -418,11 +450,7 @@ fn build_program<F: PrimeField>(
     let columns = p_columns(cs);
     if !columns.is_empty() {
         let n_sets = cs.permutation.num_sets(cs.degree());
-        let (beta_q, g_coset, delta) = (
-            fq_scalar(&beta),
-            fq_scalar(&domain.g_coset),
-            fq_scalar(&F::DELTA),
-        );
+        let (beta_q, delta) = (fq_scalar(&beta), fq_scalar(&F::DELTA));
         let last_rotation = -((cs.blinding_factors() + 1) as i32);
         let chunk_len = cs.degree() - 2;
         let z = |layout: &mut Layout, b: &mut Builder, set: usize, rot: i32| {
@@ -449,9 +477,9 @@ fn build_program<F: PrimeField>(
             value = b.fold(value, t);
         }
         // l_active(X) * (z_i(omega X) prod_j (p_j + beta s_j + gamma)
-        //                - z_i(X) prod_j (p_j + delta^k beta g X + gamma)),
+        //                - z_i(X) prod_j (p_j + delta^k beta shift X + gamma)),
         // k counting the columns across the sets, X = omega^idx.
-        let mut current_delta = beta_q * g_coset;
+        let mut current_delta = beta_q * shift;
         // Keygen makes the key's permutation cosets one per permuted column.
         assert_eq!(
             n_pk,
@@ -612,21 +640,6 @@ fn gpu_path_applies<F: PrimeField>(ext_len: usize) -> Result<bool, GpuFailure> {
     Ok(backend::should_use_gpu_ntt(ext_len)?)
 }
 
-/// Device memory the GPU path needs for a domain of `ext_len` rows: the proof's
-/// columns the program reads (from `product_base` on, the auxiliary ones are
-/// the proof's), the key's it reads unless they are cached on the device, the
-/// running values, the kernel's scratch and the NTT's batch, and a margin.
-fn device_bytes_needed(ext_len: usize, used: &Used, product_base: usize, key_cached: bool) -> u64 {
-    let count = |columns: &[bool]| columns.iter().filter(|u| **u).count();
-    let proof = count(&used.advice) + count(&used.instance) + count(&used.aux[product_base..]);
-    let key = if key_cached {
-        0
-    } else {
-        count(&used.fixed) + count(&used.aux[..product_base])
-    };
-    ge::device_bytes(ext_len, proof + key + 1) + (512 << 20) + MEMORY_MARGIN
-}
-
 /// The quotient numerator (`compute_nu_poly`'s result) computed on the GPU from
 /// the coefficient-form trace. `Ok(None)` when the quotient is not routed to
 /// the GPU (another field, CPU mode, Auto below the threshold): the caller
@@ -651,7 +664,9 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
         ));
     }
     let n_pk = pk.sigmas.cosets.len();
-    let (program, layout) = build_program(&pk.ev, domain, cs, trace.beta, n_pk)?;
+    let g_coset = fq_scalar(&domain.g_coset);
+    let build = |shift: Fq| build_program(&pk.ev, shift, cs, trace.beta, n_pk);
+    let (program, layout) = build(g_coset)?;
     let advice = trace.phase1_committed.polys_of(&cs.advice_labels());
     let instance = &trace.instance_polys;
     // The prover builds them so; a mismatch is a bug to report.
@@ -667,101 +682,61 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
         instance.len(),
         layout.n_aux(),
     );
-    let proof_aux: Vec<usize> =
-        (layout.product_base..layout.n_aux()).filter(|&j| used.aux[j]).collect();
-    let advice_used: Vec<usize> = (0..advice.len()).filter(|&c| used.advice[c]).collect();
-    let instance_used: Vec<usize> = (0..instance.len()).filter(|&c| used.instance[c]).collect();
 
-    let key = key_columns(pk)?;
-    // The quotient's working set, reserved in the backend's ledger before the
-    // first device column is made and returned when this function ends, after
-    // the last one is released. Reserved after the key's columns were asked
-    // for, and with no MSM or transform of the prover's own below: an
-    // operation holds one working set and asks for no other meanwhile.
-    let _working = ge::reserve_quotient(
-        domain.extended_k(),
-        device_bytes_needed(ext_len, &used, layout.product_base, key.is_some()),
-    )?;
-
-    // Kernel order: beta, gamma, theta, trash challenge, y.
-    let scalars = [
-        trace.beta,
-        trace.gamma,
-        trace.theta,
-        trace.trash_challenge,
-        trace.y,
-    ]
-    .map(|s| fq_scalar(&s));
-    let omega = fq_scalar(&domain.get_extended_omega());
-    let g_coset = fq_scalar(&domain.g_coset);
-    // The coset powers of coeff_to_extended: [g_coset, g_coset_inv], where the
-    // domain sets g_coset_inv = g_coset^2 (g_coset is a cube root of unity).
-    let zeta = [g_coset, g_coset.square()];
-    let rot_scale: i32 = 1 << (domain.extended_k() - domain.k());
-    let key_host = key_host_columns(pk);
-
-    // The proof's columns into the extended coset, on the device.
-    let mut coeffs: Vec<&[Fq]> = Vec::new();
-    coeffs.extend(advice_used.iter().map(|&c| fq(&advice[c][..])));
-    coeffs.extend(instance_used.iter().map(|&c| fq(&instance[c][..])));
-    for &j in &proof_aux {
-        let label = &layout.proof[j - layout.product_base];
-        let poly: &Polynomial<F, Coeff> = trace
-            .phase1_committed
-            .poly(label)
-            .or_else(|| trace.phase2_committed.poly(label))
-            .expect("the trace holds every polynomial the program reads");
-        coeffs.push(fq(&poly[..]));
-    }
-    let extended = if coeffs.is_empty() {
-        None
-    } else {
-        Some(ge::coset_extend(&coeffs, domain.extended_k(), zeta)?)
-    };
-    let proof_col = |pos: usize| extended.as_ref().map(|e| Column::Device(e, pos));
-
-    let key_col = |k: usize| match &key {
-        Some(cached) => Column::Device(cached, k),
-        None => Column::Host(key_host[k]),
-    };
-    let fixed: Vec<Option<Column>> =
-        (0..n_fixed).map(|c| used.fixed[c].then(|| key_col(c))).collect();
-    let mut advice_cols: Vec<Option<Column>> = vec![None; advice.len()];
-    for (pos, &c) in advice_used.iter().enumerate() {
-        advice_cols[c] = proof_col(pos);
-    }
-    let mut instance_cols: Vec<Option<Column>> = vec![None; instance.len()];
-    for (pos, &c) in instance_used.iter().enumerate() {
-        instance_cols[c] = proof_col(advice_used.len() + pos);
-    }
-    // l0, l_last, l_active_row and the permutation cosets come from the key
-    // (in its device order: fixed, permutation cosets, then the three).
-    let mut aux: Vec<Option<Column>> = vec![None; layout.n_aux()];
-    for j in (0..layout.product_base).filter(|&j| used.aux[j]) {
-        let k = if j < layout.pk_base {
-            n_fixed + n_pk + j
+    // The columns the program reads: the key's by their place in its device
+    // order (fixed, permutation cosets, then l0, l_last and l_active_row), the
+    // proof's as coefficients.
+    let key = |used: bool, k: usize| used.then_some(QuotientColumn::Key(k));
+    let aux = |(j, &used): (usize, &bool)| {
+        if j < layout.pk_base {
+            key(used, n_fixed + n_pk + j)
+        } else if j < layout.product_base {
+            key(used, n_fixed + (j - layout.pk_base))
         } else {
-            n_fixed + (j - layout.pk_base)
-        };
-        aux[j] = Some(key_col(k));
-    }
-    for (pos, &j) in proof_aux.iter().enumerate() {
-        aux[j] = proof_col(advice_used.len() + instance_used.len() + pos);
-    }
+            let label = &layout.proof[j - layout.product_base];
+            let poly = trace
+                .phase1_committed
+                .poly(label)
+                .or_else(|| trace.phase2_committed.poly(label))
+                .expect("the trace holds every polynomial the program reads");
+            proof_column(used, poly)
+        }
+    };
+    let columns = QuotientColumns {
+        fixed: used.fixed.iter().enumerate().map(|(c, &u)| key(u, c)).collect(),
+        advice: used.advice.iter().zip(advice).map(|(&u, p)| proof_column(u, p)).collect(),
+        instance: used.instance.iter().zip(instance).map(|(&u, p)| proof_column(u, p)).collect(),
+        aux: used.aux.iter().enumerate().map(aux).collect(),
+    };
 
+    // The backend reserves the quotient's working set and holds it until the
+    // last device column is released; no MSM or transform of the prover's own
+    // runs meanwhile: an operation holds one working set and asks for no other.
     let mut values = domain.empty_extended();
-    ge::eval_graph_mixed(
-        &program,
-        MixedColumns {
-            fixed: &fixed,
-            advice: &advice_cols,
-            instance: &instance_cols,
-            aux: &aux,
+    evaluate(
+        &Quotient {
+            k: domain.k(),
+            ext_k: domain.extended_k(),
+            ext_omega: fq_scalar(&domain.get_extended_omega()),
+            g_coset,
+            program: &|shift| build(shift).expect("built above for another shift").0,
+            key: QuotientKey {
+                slot: &pk.gpu_columns.slot,
+                extended: &key_host_columns(pk),
+                coefficients: &|| key_coefficients(pk),
+            },
+            circuits: &[columns],
+            challenges: &[],
+            // Kernel order: beta, gamma, theta, trash challenge, y.
+            scalars: [
+                trace.beta,
+                trace.gamma,
+                trace.theta,
+                trace.trash_challenge,
+                trace.y,
+            ]
+            .map(|s| fq_scalar(&s)),
         },
-        &[],
-        scalars,
-        rot_scale,
-        Some(omega),
         try_as_fq_slice_mut(&mut values[..]).expect("F is Fq"),
     )?;
     Ok(Some(values))
@@ -975,27 +950,6 @@ mod tests {
         let inputs = [2u64, 3, 5];
         let chain_value = 3 * 5u64.pow(8);
         assert_eq!(run(&b.finish(r), &inputs), chain_value + (2 + 5) - 2 * 3);
-    }
-
-    #[test]
-    fn device_bytes_count_the_columns_read() {
-        // Read: 3 advice, 1 instance, 2 of the proof's auxiliary columns (from
-        // product_base = 3), 2 fixed and 1 of the key's auxiliary columns.
-        let used = Used {
-            fixed: vec![true, false, true],
-            advice: vec![true, true, false, true],
-            instance: vec![true, false],
-            aux: vec![false, true, false, true, true],
-        };
-        let bytes = |columns: u64| columns * 32 * 1024 + (512 << 20) + (128 << 20);
-        assert_eq!(
-            device_bytes_needed(1024, &used, 3, true),
-            bytes(3 + 1 + 2 + 1)
-        );
-        assert_eq!(
-            device_bytes_needed(1024, &used, 3, false),
-            bytes(3 + 1 + 2 + 2 + 1 + 1)
-        );
     }
 
     #[test]
@@ -1282,5 +1236,31 @@ mod numerator_tests {
             .expect("the GPU numerator")
             .expect("the GPU path applies");
         assert!(again[..] == cpu[..], "the second GPU numerator differs");
+
+        // With less and less of the device's memory free, down to where it is
+        // evaluated one coset at a time: the same numerator throughout.
+        use midnight_bls12_381_cuda::memory::{self, Resident};
+        let ledger = memory::ledger().expect("a usable GPU");
+        let cosets = 1u64 << (pk.vk.domain.extended_k() - k);
+        assert!(cosets > 1, "the circuit's extended domain is one coset");
+        let mut free = memory::free(ledger.capacity(), ledger.held());
+        loop {
+            free -= free / 8;
+            let others = memory::free(ledger.capacity(), ledger.held()) - free;
+            let _others = ledger.try_reserve_resident(Resident::Cached, others).expect("free");
+            let evals = gpu_op_count(backend::line_id(), OpKind::GraphEval);
+            let gpu = try_compute_nu_poly(&pk, &trace)
+                .expect("the GPU numerator in less memory")
+                .expect("the GPU path applies");
+            assert!(
+                gpu[..] == cpu[..],
+                "with {free} bytes free: the GPU numerator differs"
+            );
+            let evals = gpu_op_count(backend::line_id(), OpKind::GraphEval) - evals;
+            if evals == cosets {
+                break;
+            }
+            assert_eq!(evals, 1, "one evaluation, or one for each coset");
+        }
     }
 }

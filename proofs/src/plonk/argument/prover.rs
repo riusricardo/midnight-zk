@@ -123,6 +123,13 @@ impl<F: PrimeField> KeyGroup<F> {
         }
     }
 
+    /// The polynomial of `label`, for evaluating the quotient: nothing of it
+    /// goes to the transcript there.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn poly(&self, label: &PolynomialLabel) -> Option<&Polynomial<F, Coeff>> {
+        self.committed.poly(label)
+    }
+
     /// The group as a [`Committed`], given the witness that the verifying key
     /// holding its commitment has been absorbed.
     ///
