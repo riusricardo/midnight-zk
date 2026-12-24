@@ -379,8 +379,8 @@ fn gpu_proof_bytes_match_cpu() {
         instances.iter().map(|[x, y]| [&x[..], &y[..]]).collect();
     let prover_instances: Vec<&[&[Fq]]> = prover_instances.iter().map(|i| &i[..]).collect();
 
-    let mut transcript = CircuitTranscript::<Blake2bState>::init();
-    let mut prove = || {
+    let prove = || {
+        let mut transcript = CircuitTranscript::<Blake2bState>::init();
         create_proof::<_, Scheme, _, _>(
             &params,
             &pk,
@@ -390,19 +390,25 @@ fn gpu_proof_bytes_match_cpu() {
             &mut transcript,
             ChaCha8Rng::seed_from_u64(0x5EED),
         )
+        .expect("create_proof");
+        transcript.finalize()
     };
     #[cfg(feature = "gpu")]
-    let proved = if on_gpu {
+    let proof = if on_gpu {
         use midnight_proofs::gpu_accel::backend::diag::OpKind;
-        midnight_bls12_381_cuda::settle_calibration();
-        common::expect_gpu_ops(&[OpKind::Msm, OpKind::Ntt, OpKind::GraphEval], prove)
+        let _gpu = common::gpu_test();
+        let proof = common::expect_gpu_ops(&[OpKind::Msm, OpKind::Ntt, OpKind::GraphEval], prove);
+        // The same bytes whatever memory the quotient gets.
+        let cosets = 1 << (pk.get_vk().get_domain().extended_k() - K);
+        common::down_to_cosets(circuits.len() as u64, cosets, |memory| {
+            assert!(prove() == proof, "{memory}: the proof differs")
+        });
+        proof
     } else {
         prove()
     };
     #[cfg(not(feature = "gpu"))]
-    let proved = prove();
-    proved.expect("create_proof");
-    let proof = transcript.finalize();
+    let proof = prove();
 
     let digest = blake2b_simd::Params::new().hash_length(16).hash(&proof);
     println!(
