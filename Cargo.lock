@@ -418,6 +418,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "console"
 version = "0.15.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -981,6 +990,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "icicle-bls12-381"
+version = "4.0.0"
+source = "git+https://github.com/ingonyama-zk/icicle.git?tag=v4.0.0#6c77775961b0e4dc2be359feec1ac11536c18043"
+dependencies = [
+ "cmake",
+ "icicle-core",
+ "icicle-hash",
+ "icicle-runtime",
+ "serde",
+]
+
+[[package]]
+name = "icicle-core"
+version = "4.0.0"
+source = "git+https://github.com/ingonyama-zk/icicle.git?tag=v4.0.0#6c77775961b0e4dc2be359feec1ac11536c18043"
+dependencies = [
+ "cmake",
+ "hex",
+ "icicle-runtime",
+ "once_cell",
+ "rand 0.8.7",
+ "rayon",
+ "serde",
+]
+
+[[package]]
+name = "icicle-hash"
+version = "4.0.0"
+source = "git+https://github.com/ingonyama-zk/icicle.git?tag=v4.0.0#6c77775961b0e4dc2be359feec1ac11536c18043"
+dependencies = [
+ "cmake",
+ "icicle-core",
+ "icicle-runtime",
+ "rand 0.8.7",
+]
+
+[[package]]
+name = "icicle-runtime"
+version = "4.0.0"
+source = "git+https://github.com/ingonyama-zk/icicle.git?tag=v4.0.0#6c77775961b0e4dc2be359feec1ac11536c18043"
+dependencies = [
+ "cmake",
+ "once_cell",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1108,6 +1163,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnight-bls12-381-cuda"
+version = "0.3.1"
+source = "git+https://github.com/riusricardo/midnight-bls12-381-cuda?branch=main#93adbe1814b2b5fada07ff34fb3326ce884b7eca"
+dependencies = [
+ "ff",
+ "group",
+ "icicle-bls12-381",
+ "icicle-core",
+ "icicle-runtime",
+ "libc",
+ "midnight-curves",
+ "once_cell",
+ "rayon",
+ "static_assertions",
+ "tracing",
+]
+
+[[package]]
 name = "midnight-circuits"
 version = "8.0.0-rc.2"
 dependencies = [
@@ -1176,10 +1249,12 @@ dependencies = [
  "getrandom 0.2.17",
  "group",
  "itertools 0.15.0",
+ "midnight-bls12-381-cuda",
  "midnight-circuits",
  "midnight-curves",
  "midnight-zk-stdlib",
  "num-bigint",
+ "once_cell",
  "proptest",
  "rand 0.8.7",
  "rand_chacha",
@@ -1877,6 +1952,12 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+
+[[package]]
+name = "static_assertions"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "strsim"
