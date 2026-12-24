@@ -452,8 +452,16 @@ fn gpu_proof_fidelity() {
     #[cfg(feature = "gpu")]
     let (proof_single, proof_multi) = if on_gpu {
         use midnight_proofs::gpu_accel::backend::diag::OpKind;
-        midnight_bls12_381_cuda::settle_calibration();
-        common::expect_gpu_ops(&[OpKind::Msm, OpKind::Ntt, OpKind::GraphEval], prove_both)
+        let _gpu = common::gpu_test();
+        let proofs =
+            common::expect_gpu_ops(&[OpKind::Msm, OpKind::Ntt, OpKind::GraphEval], prove_both);
+        // The same bytes whatever memory the quotients get.
+        let cosets = 1 << (vk.get_domain().extended_k() - K);
+        let circuits = (single.len() + multi.len()) as u64;
+        common::down_to_cosets(circuits, cosets, |memory| {
+            assert!(prove_both() == proofs, "{memory}: a proof differs")
+        });
+        proofs
     } else {
         prove_both()
     };

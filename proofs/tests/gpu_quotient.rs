@@ -5,7 +5,9 @@
 //! Each proof must run the GPU evaluation (the backend's GraphEval counter, no
 //! fallback), leave the key's columns cached on the device, and be accepted by
 //! the verifier's pairing computed with BLST alone: a wrong numerator gives a
-//! quotient the verifier rejects.
+//! quotient the verifier rejects. The same proof is then made with less and
+//! less of the device's memory free, down to where the quotient is evaluated
+//! one coset at a time.
 //!
 //!   ICICLE_BACKEND_INSTALL_DIR=<install> \
 //!     cargo test --release --features gpu --test gpu_quotient
@@ -18,7 +20,7 @@
 mod common;
 
 use blake2b_simd::State as Blake2bState;
-use common::{expect_gpu_ops, gpu_ntt_k, gpu_test, Verdict};
+use common::{down_to_cosets, expect_gpu_ops, gpu_ntt_k, gpu_test, Verdict};
 use midnight_curves::{Bls12, Fq, G1Projective};
 use midnight_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
@@ -225,13 +227,16 @@ fn permutation_sets(cs: &ConstraintSystem<Fq>) -> (usize, bool) {
     (columns.div_ceil(chunk), columns % chunk != 0)
 }
 
-/// Proves `circuits` circuits of the shape on the GPU and checks the proof
-/// with BLST; returns the shape's permutation sets for the caller's claim.
+/// Proves `circuits` circuits of the shape, of `2^k` rows or as many as the
+/// GPU takes, and checks the proof with BLST, with all of the device's memory
+/// and with less and less of it, down to where the quotient runs one coset at
+/// a time; returns the shape's permutation sets for the caller's claim.
 fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(
     circuits: usize,
+    k: u32,
 ) -> (usize, bool) {
     let _gpu = gpu_test();
-    let k = gpu_ntt_k(10);
+    let k = gpu_ntt_k(k);
     let rows = 1usize << (k - 1);
     let params = ParamsKZG::<Bls12>::unsafe_setup(k, ChaCha8Rng::seed_from_u64(1));
     let shape = ShapeCircuit::<EQ, LOOKUPS, TRASH> { rows, offset: 0 };
@@ -258,59 +263,65 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(
     let publics: Vec<Vec<Fq>> = circuits.iter().map(|c| vec![Fq::from(c.x(0, 0))]).collect();
     let instances: Vec<Vec<&[Fq]>> = publics.iter().map(|p| vec![p.as_slice()]).collect();
     let instances: Vec<&[&[Fq]]> = instances.iter().map(|i| i.as_slice()).collect();
-    let proof = expect_gpu_ops(&[OpKind::GraphEval], || {
-        let mut transcript = CircuitTranscript::<Blake2bState>::init();
-        create_proof::<Fq, Scheme, _, _>(
+    let committed: Vec<&[G1Projective]> = vec![&[]; circuits.len()];
+    let prove = |memory: &str| {
+        let proof = expect_gpu_ops(&[OpKind::GraphEval], || {
+            let mut transcript = CircuitTranscript::<Blake2bState>::init();
+            create_proof::<Fq, Scheme, _, _>(
+                &params,
+                &pk,
+                &circuits,
+                0,
+                &instances,
+                ChaCha8Rng::seed_from_u64(2),
+                &mut transcript,
+            )
+            .unwrap_or_else(|e| panic!("create_proof, {memory}: {e}"));
+            transcript.finalize()
+        });
+        let mut transcript = CircuitTranscript::<Blake2bState>::init_from_bytes(&proof);
+        let verdict = Verdict::of(
             &params,
-            &pk,
-            &circuits,
-            0,
-            &instances,
-            ChaCha8Rng::seed_from_u64(2),
-            &mut transcript,
-        )
-        .expect("create_proof");
-        transcript.finalize()
-    });
+            prepare::<Fq, Scheme, _>(vk, &committed, &instances, &mut transcript),
+        );
+        assert_eq!(verdict, Verdict::Accepted, "the proof, {memory}");
+    };
+    prove("all memory");
     assert!(
         format!("{pk:?}").contains("KeyColumns { cached: true }"),
         "the key's columns are not cached"
     );
-
-    let committed: Vec<&[G1Projective]> = vec![&[]; circuits.len()];
-    let mut transcript = CircuitTranscript::<Blake2bState>::init_from_bytes(&proof);
-    let verdict = Verdict::of(
-        &params,
-        prepare::<Fq, Scheme, _>(vk, &committed, &instances, &mut transcript),
-    );
-    assert_eq!(verdict, Verdict::Accepted, "the proof");
+    let cosets = 1u64 << (vk.get_domain().extended_k() - k);
+    down_to_cosets(circuits.len() as u64, cosets, prove);
     permutation_sets(cs)
 }
 
+/// With so few columns, only a larger circuit's quotient takes more memory
+/// than the smallest batch of an MSM, which every proof needs.
 #[test]
 fn gates_only() {
-    assert_eq!(prove_shape::<0, 0, 0>(1), (0, false));
+    assert_eq!(prove_shape::<0, 0, 0>(1, 15), (0, false));
 }
 
 #[test]
 fn one_equality_column_and_a_lookup() {
-    assert_eq!(prove_shape::<1, 1, 0>(1).0, 1);
+    assert_eq!(prove_shape::<1, 1, 0>(1, 10).0, 1);
 }
 
 #[test]
 fn one_permutation_set_two_lookups_two_trashcans() {
-    assert_eq!(prove_shape::<2, 2, 2>(1).0, 1);
+    assert_eq!(prove_shape::<2, 2, 2>(1, 10).0, 1);
 }
 
 #[test]
 fn several_permutation_sets_the_last_partial() {
-    let (sets, partial) = prove_shape::<7, 1, 1>(1);
+    let (sets, partial) = prove_shape::<7, 1, 1>(1, 10);
     assert!(sets >= 2 && partial, "{sets} sets, last partial: {partial}");
 }
 
 #[test]
 fn two_circuits_in_one_proof() {
-    prove_shape::<3, 1, 1>(2);
+    prove_shape::<3, 1, 1>(2, 10);
 }
 
 /// The CUDA errors a sweep injects, with whether the proof's failure must be
