@@ -12,16 +12,15 @@ use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
 // GPU types via bridge module (single import point)
 #[cfg(feature = "gpu")]
 use crate::gpu_accel::{
-    is_g1_affine, projective_to_curve, should_use_gpu, try_as_fq_slice, try_as_g1_affine_slice,
-    GpuMsmContext, MsmHandle, PrecomputedBases,
+    fail, is_g1_affine, projective_to_curve, should_use_gpu, try_as_fq_slice,
+    try_as_g1_affine_slice, GpuFailure, GpuMsmContext, MsmHandle, PrecomputedBases,
 };
 
 #[cfg(feature = "gpu")]
-/// An MSM context on the process's GPU, or `None` when the GPU cannot be used:
-/// the caller then computes on the CPU (correctness fix C5). Cheap: the backend
-/// decides once per process whether the GPU can be used.
-pub(crate) fn try_get_msm_context() -> Option<GpuMsmContext> {
-    GpuMsmContext::new().ok()
+/// An MSM context on the process's GPU, or why the GPU cannot be used. Cheap:
+/// the backend decides once per process whether the GPU can be used.
+pub(crate) fn try_get_msm_context() -> Result<GpuMsmContext, GpuFailure> {
+    GpuMsmContext::new().map_err(GpuFailure::from)
 }
 
 use super::params::ParamsVerifierKZG;
@@ -122,32 +121,23 @@ where
 }
 
 #[cfg(feature = "gpu")]
-/// Fallible MSM using pre-uploaded GPU bases.
-///
-/// Returns an error (for CPU fallback) instead of panicking when the
-/// GPU/backend is unavailable or the MSM fails (correctness fix C5). This is
-/// the primitive used by the commit hot path.
+/// The MSM of `coeffs` over bases already on the GPU, or the GPU's failure:
+/// the primitive of the commitments' GPU path. The caller routed this MSM to
+/// the GPU, so `C` is midnight's G1 (anything else is a bug of the caller and
+/// panics).
 pub fn try_msm_with_cached_bases<C: CurveAffine + 'static>(
     coeffs: &[C::Scalar],
     device_bases: &PrecomputedBases,
-) -> Result<C::Curve, crate::poly::Error>
+) -> Result<C::Curve, GpuFailure>
 where
     C::Scalar: ff::PrimeField + 'static,
 {
-    // Verify we're using midnight_curves (BLS12-381) and convert coefficients.
-    // The curve check makes the `projective_to_curve` reinterpretation below
-    // valid for any `C` (it only debug-asserts it).
-    if !is_g1_affine::<C>() {
-        return Err(crate::poly::Error::OpeningError);
-    }
-    let fq_coeffs = try_as_fq_slice(coeffs).ok_or(crate::poly::Error::OpeningError)?;
+    assert!(is_g1_affine::<C>(), "a GPU MSM over another curve");
+    let fq_coeffs = try_as_fq_slice(coeffs).expect("the scalars of midnight's G1");
 
-    let ctx = try_get_msm_context().ok_or(crate::poly::Error::OpeningError)?;
-    let handle = ctx
-        .msm_with_device_bases_async(fq_coeffs, device_bases)
-        .map_err(|_| crate::poly::Error::OpeningError)?;
-    let res = handle.wait().map_err(|_| crate::poly::Error::OpeningError)?;
-    Ok(projective_to_curve::<C>(res))
+    let ctx = try_get_msm_context()?;
+    let handle = ctx.msm_with_device_bases_async(fq_coeffs, device_bases)?;
+    Ok(projective_to_curve::<C>(handle.wait()?))
 }
 
 /// Wrapper over the MSM function to use the blstrs underlying function, with
@@ -155,20 +145,15 @@ where
 ///
 /// # GPU acceleration (`gpu` feature)
 ///
-/// This is the **non-cached** MSM path. SRS commitments (`commit()` /
-/// `commit_lagrange()`) use bases pre-uploaded to GPU memory
-/// (`try_msm_with_cached_bases()`) and only fall back to this function.
+/// This is the MSM over bases given by the caller: the verification
+/// accumulator (`MSMKZG::eval()`) and the commitments the routing sends to
+/// the CPU. SRS commitments routed to the GPU (`commit()` /
+/// `commit_lagrange()`) use the bases already uploaded
+/// (`try_msm_with_cached_bases()`).
 ///
-/// **Call sites:**
-/// - `MSMKZG::eval()` - Verification accumulator (small, BLST is fine)
-/// - Fallback when `!should_use_gpu(size)` - Small MSMs use BLST
-/// - CPU fallback of the cached-bases commit paths
-///
-/// For BLS12-381 MSMs at or above the GPU threshold (`should_use_gpu`), the
-/// projective bases are converted to affine and the MSM runs on the GPU. Any
-/// GPU failure (or an unavailable GPU context) is reported through
-/// `note_gpu_fallback` (fatal under `MIDNIGHT_GPU_STRICT`) and the MSM is then
-/// computed on the CPU below.
+/// A BLS12-381 MSM at or above the GPU threshold (`should_use_gpu`) runs on
+/// the GPU, over the bases converted to affine. It completes there or fails
+/// the proof ([`fail`]): the CPU computes only what the routing sent to it.
 pub fn msm_specific<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) -> C::Curve {
     #[cfg(feature = "trace-msm")]
     let start = std::time::Instant::now();
@@ -182,58 +167,32 @@ pub fn msm_specific<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) ->
     {
         let size = coeffs.len();
 
-        // Check if GPU should be used (respects MIDNIGHT_DEVICE and size threshold)
-        // If false, fall through to the CPU path below.
-        // Correctness fix C5: probe the GPU context WITHOUT panicking. On GPU
-        // unavailability (`try_get_msm_context` -> None) or any GPU error, fall through
-        // to the CPU path below. This makes `msm_specific` a safe fallback
-        // target for the commit hot path even on a `gpu`-built binary running
-        // with no usable GPU. Midnight's G1 only: its scalars are `Fq` (both
-        // views check the exact type they reinterpret).
+        // Midnight's G1 only: its scalars are `Fq` (both views check the exact
+        // type they reinterpret). Another curve has no GPU path and is not
+        // routed; the routing is asked (`MIDNIGHT_DEVICE`, the size) only for
+        // midnight's.
         let midnight_g1 = is_g1_affine::<C>().then(|| try_as_fq_slice(coeffs)).flatten();
-        if let (Some(fq_coeffs), true) = (midnight_g1, should_use_gpu(size)) {
-            if let Some(ctx) = try_get_msm_context() {
-                #[cfg(feature = "trace-msm")]
-                eprintln!("   [MSM] Using GPU backend ({} points)", size);
+        if let Some(fq_coeffs) = midnight_g1.filter(|_| should_use_gpu(size)) {
+            #[cfg(feature = "trace-msm")]
+            eprintln!("   [MSM] Using GPU backend ({} points)", size);
 
-                // The GPU MSM takes affine bases.
-                let mut affine = vec![C::identity(); bases.len()];
-                C::Curve::batch_normalize(bases, &mut affine);
-                let bases_affine =
-                    try_as_g1_affine_slice(&affine).expect("C is midnight's G1Affine");
+            // The GPU MSM takes affine bases.
+            let mut affine = vec![C::identity(); bases.len()];
+            C::Curve::batch_normalize(bases, &mut affine);
+            let bases_affine = try_as_g1_affine_slice(&affine).expect("C is midnight's G1Affine");
 
-                match ctx.msm(fq_coeffs, bases_affine) {
-                    Ok(res) => {
-                        #[cfg(feature = "trace-msm")]
-                        eprintln!("✓  [MSM] Completed in {:?}", start.elapsed());
+            let res = try_get_msm_context()
+                .and_then(|ctx| Ok(ctx.msm(fq_coeffs, bases_affine)?))
+                .unwrap_or_else(|e| fail(e));
 
-                        return projective_to_curve::<C>(res);
-                    }
-                    Err(e) => {
-                        // GPU MSM was attempted and FAILED: make it observable +
-                        // strict-fatal (was silent unless the trace-msm feature was
-                        // on), then fall through to the CPU path below.
-                        midnight_bls12_381_cuda::config::note_gpu_fallback(
-                            "MSM (msm_specific)",
-                            &format!("{:?}", e),
-                        );
-                    }
-                }
-            } else {
-                // GPU was expected (should_use_gpu true) but the MSM context is
-                // unavailable — e.g. the backend .so failed to load or a wrong
-                // ICICLE_BACKEND_INSTALL_DIR. This was a fully silent BLST
-                // fallback (the backend-dir trap); make it observable +
-                // strict-fatal before falling through to the CPU path.
-                midnight_bls12_381_cuda::config::note_gpu_fallback(
-                    "MSM (msm_specific): GPU context unavailable",
-                    "try_get_msm_context() returned None",
-                );
-            }
+            #[cfg(feature = "trace-msm")]
+            eprintln!("✓  [MSM] Completed in {:?}", start.elapsed());
+
+            return projective_to_curve::<C>(res);
         }
     }
 
-    let result = msm_cpu::<C>(coeffs, bases);
+    let result = msm_cpu::<C>(coeffs, bases); // cpu: routed
 
     #[cfg(feature = "trace-msm")]
     eprintln!("✓  [MSM] Completed in {:?}", start.elapsed());
@@ -243,7 +202,8 @@ pub fn msm_specific<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) ->
 
 /// The CPU multi-scalar multiplication of [`msm_specific`], which never uses
 /// the GPU: BLST's multi-exponentiation for midnight's G1, `msm_best`
-/// otherwise and above 2^19 points.
+/// otherwise and above 2^19 points. For the MSMs the routing or a batch's
+/// plan gave to the CPU before they started.
 #[allow(unsafe_code)]
 pub(crate) fn msm_cpu<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) -> C::Curve {
     // We empirically checked that for MSMs larger than 2**18, the blstrs
@@ -258,12 +218,12 @@ pub(crate) fn msm_cpu<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) 
         // Safe: we just checked type
         let coeffs = unsafe { &*(coeffs as *const _ as *const [Fq]) };
         let bases = unsafe { &*(bases as *const _ as *const [G1Projective]) };
-        let res = G1Projective::multi_exp(bases, coeffs);
+        let res = G1Projective::multi_exp(bases, coeffs); // cpu: definition
         unsafe { std::mem::transmute_copy(&res) }
     } else {
         let mut affine_bases = vec![C::identity(); coeffs.len()];
         C::Curve::batch_normalize(bases, &mut affine_bases);
-        msm_best(coeffs, &affine_bases)
+        msm_best(coeffs, &affine_bases) // cpu: definition
     }
 }
 
@@ -298,7 +258,13 @@ where
         self,
         params: &<KZGCommitmentScheme<E> as PolynomialCommitmentScheme<E::Fr>>::VerifierParameters,
     ) -> Result<(), Error> {
-        self.check(params).then_some(()).ok_or(Error::OpeningError)
+        // In forced GPU mode the accumulator's MSMs run on the GPU: a failure
+        // there is this verification's error, not a rejected proof.
+        #[cfg(feature = "gpu")]
+        let accepted = crate::gpu_accel::catch(|| self.check(params)).map_err(Error::Gpu)?;
+        #[cfg(not(feature = "gpu"))]
+        let accepted = self.check(params);
+        accepted.then_some(()).ok_or(Error::OpeningError)
     }
 }
 
@@ -394,7 +360,7 @@ where
 pub fn msm_with_cached_bases_async<C: CurveAffine + 'static>(
     coeffs: &[C::Scalar],
     device_bases: &PrecomputedBases,
-) -> Result<MsmHandle, crate::poly::Error>
+) -> Result<MsmHandle, GpuFailure>
 where
     C::Scalar: ff::PrimeField + 'static,
 {
@@ -404,11 +370,9 @@ where
         coeffs.len()
     );
 
-    // Use dispatch helper for type-safe conversion. Errors (rather than
-    // panics) so callers can fall back to CPU (fix C5).
-    let fq_coeffs = try_as_fq_slice(coeffs).ok_or(crate::poly::Error::OpeningError)?;
+    // The caller routed this MSM to the GPU, so its scalars are midnight's.
+    let fq_coeffs = try_as_fq_slice(coeffs).expect("the scalars of midnight's G1");
 
-    let ctx = try_get_msm_context().ok_or(crate::poly::Error::OpeningError)?;
-    ctx.msm_with_device_bases_async(fq_coeffs, device_bases)
-        .map_err(|_| crate::poly::Error::OpeningError)
+    let ctx = try_get_msm_context()?;
+    Ok(ctx.msm_with_device_bases_async(fq_coeffs, device_bases)?)
 }

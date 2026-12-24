@@ -98,42 +98,36 @@ where
         let size = scalars.len();
         assert!(params.g.len() >= size);
 
-        // Use cached GPU bases when available (following ingonyama-zk pattern)
+        // A commitment routed to the GPU runs over the bases uploaded once.
         #[cfg(feature = "gpu")]
         let result = {
             use crate::{
-                gpu_accel::should_use_gpu,
+                gpu_accel::{fail, should_use_gpu},
                 poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine},
             };
 
-            // Engines other than midnight BLS12-381 have no GPU path: CPU is
-            // their intended path, so they skip it without a fallback report.
+            // Engines other than midnight BLS12-381 have no GPU path and are
+            // not routed: the CPU is their path.
             if is_gpu_engine::<E>() && should_use_gpu(size) {
-                // Correctness fix C5: try the cached-bases GPU MSM; on GPU unavailability or
-                // any GPU error, fall back to the (GPU-safe) BLST path instead of panicking.
-                match params.try_get_or_upload_gpu_bases().and_then(|db| {
-                    // Precomputed bases (MIDNIGHT_MSM_PRECOMPUTE > 1) only serve MSMs of
-                    // the uploaded size n, so a shorter polynomial (e.g. the n-1
-                    // coefficient opening quotient of `multi_open`, on every proof) is
-                    // zero-padded to n. Zero scalars leave the commitment unchanged; this
-                    // expected size mismatch is not a GPU failure.
-                    if db.is_precomputed() && size < db.original_size() {
-                        let mut padded = scalars.to_vec();
-                        padded.resize(db.original_size(), E::Fr::ZERO);
-                        try_msm_with_cached_bases::<E::G1Affine>(&padded, db)
-                    } else {
-                        try_msm_with_cached_bases::<E::G1Affine>(scalars, db)
-                    }
-                }) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        midnight_bls12_381_cuda::config::note_gpu_fallback(
-                            "MSM (cached bases, commit)",
-                            &format!("{:?}", e),
-                        );
-                        msm_specific::<E::G1Affine>(scalars, &params.g[..size])
-                    }
-                }
+                // On the GPU, or the proof fails: nothing commits on the CPU
+                // in its place.
+                params
+                    .try_get_or_upload_gpu_bases()
+                    .and_then(|db| {
+                        // Precomputed bases (MIDNIGHT_MSM_PRECOMPUTE > 1) only serve MSMs
+                        // of the uploaded size n, so a shorter polynomial (e.g. the n-1
+                        // coefficient opening quotient of `multi_open`, on every proof)
+                        // is zero-padded to n. Zero scalars leave the commitment
+                        // unchanged.
+                        if db.is_precomputed() && size < db.original_size() {
+                            let mut padded = scalars.to_vec();
+                            padded.resize(db.original_size(), E::Fr::ZERO);
+                            try_msm_with_cached_bases::<E::G1Affine>(&padded, db)
+                        } else {
+                            try_msm_with_cached_bases::<E::G1Affine>(scalars, db)
+                        }
+                    })
+                    .unwrap_or_else(|e| fail(e))
             } else {
                 msm_specific::<E::G1Affine>(scalars, &params.g[..size])
             }
@@ -169,27 +163,17 @@ where
         #[cfg(feature = "gpu")]
         let result = {
             use crate::{
-                gpu_accel::should_use_gpu,
+                gpu_accel::{fail, should_use_gpu},
                 poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine},
             };
 
             // Engines other than midnight BLS12-381 have no GPU path (see `commit`).
             if is_gpu_engine::<E>() && should_use_gpu(size) {
-                // Correctness fix C5: try the cached-bases GPU MSM; on GPU unavailability or
-                // any GPU error, fall back to the (GPU-safe) BLST path instead of panicking.
-                match params
+                // On the GPU, or the proof fails (see `commit`).
+                params
                     .try_get_or_upload_gpu_lagrange_bases()
                     .and_then(|db| try_msm_with_cached_bases::<E::G1Affine>(scalars, db))
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        midnight_bls12_381_cuda::config::note_gpu_fallback(
-                            "MSM (cached bases, commit_lagrange)",
-                            &format!("{:?}", e),
-                        );
-                        msm_specific::<E::G1Affine>(scalars, &params.g_lagrange[0..size])
-                    }
-                }
+                    .unwrap_or_else(|e| fail(e))
             } else {
                 msm_specific::<E::G1Affine>(scalars, &params.g_lagrange[0..size])
             }

@@ -39,6 +39,31 @@ pub enum Error {
     TableError(TableError),
     /// The SRS provided does not have the correct size for the Circuit
     SrsError(usize, usize),
+    /// A GPU operation failed. An operation routed to the GPU completes there
+    /// or fails what it was part of: nothing computes it on the CPU instead.
+    #[cfg(feature = "gpu")]
+    Gpu(crate::gpu_accel::GpuFailure),
+}
+
+/// Runs a public entry of the prover or of key generation. A GPU failure that
+/// left its operation through a signature without an error
+/// ([`crate::gpu_accel::fail`]) is returned as the entry's error; any other
+/// panic continues. After an error the entry's transcript and rng are in an
+/// unknown state, as after any error returned midway.
+#[cfg(feature = "gpu")]
+pub(crate) fn returning_gpu_failures<T>(
+    entry: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    crate::gpu_accel::catch(entry).unwrap_or_else(|failure| Err(Error::Gpu(failure)))
+}
+
+/// A build without `gpu` has no GPU failure to return.
+#[cfg(not(feature = "gpu"))]
+#[inline]
+pub(crate) fn returning_gpu_failures<T>(
+    entry: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    entry()
 }
 
 impl From<io::Error> for Error {
@@ -80,7 +105,9 @@ impl fmt::Display for Error {
                 "Column {column:?} must be included in the permutation. Help: try applying `meta.enable_equalty` on the column",
             ),
             Error::TableError(error) => write!(f, "{error}"),
-            Error::SrsError(srs_k, circuit_k) => write!(f, "The SRS (with size {srs_k}) does not match for the given circuit (of size {circuit_k})")
+            Error::SrsError(srs_k, circuit_k) => write!(f, "The SRS (with size {srs_k}) does not match for the given circuit (of size {circuit_k})"),
+            #[cfg(feature = "gpu")]
+            Error::Gpu(failure) => write!(f, "GPU failure: {failure}"),
         }
     }
 }
@@ -89,6 +116,8 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Error::Transcript(e) => Some(e),
+            #[cfg(feature = "gpu")]
+            Error::Gpu(failure) => Some(failure),
             _ => None,
         }
     }

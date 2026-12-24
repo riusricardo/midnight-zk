@@ -145,7 +145,7 @@ fn gpu_msm_benchmark() {
             "✗ CPU wins"
         };
 
-        let gpu_better = should_use_gpu(size);
+        let gpu_better = should_use_gpu(size).expect("a usable GPU");
         let threshold_marker = if gpu_better { "→" } else { " " };
 
         println!(
@@ -238,7 +238,7 @@ fn gpu_msm_benchmark_quick() {
 /// - tiny scalars: only the lowest window is populated
 #[test]
 fn gpu_msm_correctness_degenerate_scalars() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let ctx = GpuMsmContext::new().expect("Failed to create GPU context");
     let k = 16;
     let size = 1usize << k;
@@ -288,7 +288,7 @@ fn gpu_msm_correctness_degenerate_scalars() {
 /// signed digits can put +P and -P for the same base into one bucket.
 #[test]
 fn gpu_msm_correctness_duplicate_points() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let ctx = GpuMsmContext::new().expect("Failed to create GPU context");
     let k = 14;
     let size = 1usize << k;

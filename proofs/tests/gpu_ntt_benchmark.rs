@@ -83,7 +83,7 @@ fn bench_size(k: u32, reps: usize) -> (f64, f64, f64) {
 #[test]
 #[ignore]
 fn gpu_ntt_benchmark() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     // Domain init + CUDA context warmup (paid once, outside timings)
     {
         let mut warm: Vec<Scalar> = (0..4096).map(|i| Scalar::from(i as u64)).collect();

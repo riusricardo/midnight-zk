@@ -509,28 +509,32 @@ where
     // the process's one proof in flight (`poly::kzg::split`).
     #[cfg(feature = "gpu")]
     let _in_flight = crate::poly::kzg::split::proof_in_flight();
-    super::phase_trace::begin();
-    let trace = compute_trace(
-        params,
-        pk,
-        circuits,
-        #[cfg(feature = "committed-instances")]
-        nb_committed_instances,
-        instances,
-        &mut rng,
-        transcript,
-    )?;
-    let proof = finalise_proof(
-        params,
-        pk,
-        #[cfg(feature = "committed-instances")]
-        nb_committed_instances,
-        trace,
-        &mut rng,
-        transcript,
-    );
-    super::phase_trace::end(pk.vk.domain.k());
-    proof
+    // A GPU operation that fails anywhere below fails the proof, with its
+    // error.
+    super::error::returning_gpu_failures(|| {
+        super::phase_trace::begin();
+        let trace = compute_trace(
+            params,
+            pk,
+            circuits,
+            #[cfg(feature = "committed-instances")]
+            nb_committed_instances,
+            instances,
+            &mut rng,
+            transcript,
+        )?;
+        let proof = finalise_proof(
+            params,
+            pk,
+            #[cfg(feature = "committed-instances")]
+            nb_committed_instances,
+            trace,
+            &mut rng,
+            transcript,
+        );
+        super::phase_trace::end(pk.vk.domain.k());
+        proof
+    })
 }
 
 pub(super) fn compute_instances<F, CS, T>(
@@ -767,8 +771,9 @@ pub(super) fn compute_h_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitm
         y,
         ..
     } = &trace;
-    // The whole numerator on the GPU when that applies (bit-identical values,
-    // the cosets built on the device); otherwise the CPU path below.
+    // The whole numerator on the GPU when the routing sends it there
+    // (bit-identical values, the cosets built on the device), or the proof
+    // fails; otherwise, as routed, the CPU path below.
     #[cfg(feature = "gpu")]
     if let Some(h) = super::gpu_eval::try_compute_h_poly(
         pk,
@@ -779,7 +784,9 @@ pub(super) fn compute_h_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitm
         permutations,
         challenges,
         [*y, *beta, *gamma, *theta, *trash_challenge],
-    ) {
+    )
+    .unwrap_or_else(|e| crate::gpu_accel::fail(e))
+    {
         super::phase_trace::mark("h_eval_gpu");
         return h;
     }
@@ -805,6 +812,7 @@ pub(super) fn compute_h_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitm
     super::phase_trace::mark("h_cosets");
 
     // Evaluate the h(X) polynomial
+    // cpu: routed
     pk.ev.evaluate_h::<ExtendedLagrangeCoeff>(
         &pk.vk.domain,
         &pk.vk.cs,

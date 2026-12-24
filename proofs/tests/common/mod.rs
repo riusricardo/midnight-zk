@@ -115,12 +115,8 @@ pub use gpu::*;
 
 #[cfg(feature = "gpu")]
 mod gpu {
-    use std::{
-        io::Write,
-        sync::{Mutex, MutexGuard},
-    };
+    use std::sync::{Mutex, MutexGuard};
 
-    use midnight_bls12_381_cuda::config::{gpu_fallback_count, gpu_strict};
     use midnight_proofs::gpu_accel::backend::{
         self,
         diag::{gpu_op_count, OpKind},
@@ -128,30 +124,22 @@ mod gpu {
 
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// Taken first by every GPU test. `None` means skip: there is no GPU
-    /// backend and `MIDNIGHT_GPU_STRICT=1` is not set (under strict mode,
-    /// how every gate runs, a missing GPU fails the test). The skip is
-    /// written straight to stderr, past the harness's output capture, so a
-    /// run that skipped says so. Otherwise a guard that keeps the binary's
-    /// other GPU tests out of this one, with the lazy calibration resolved
-    /// (on a cold cache it measures, which would move the counters inside a
-    /// window).
-    pub fn gpu_test() -> Option<MutexGuard<'static, ()>> {
+    /// Taken first by every GPU test: a guard that keeps the binary's other
+    /// GPU tests out of this one, with the process's start-up done (the
+    /// warm-up launches MSMs, and on a cold cache the calibration measures,
+    /// which would move the counters inside a window). A GPU test needs a
+    /// GPU: without the backend, or when the device mode does not get the
+    /// usable GPU it needs, it fails here.
+    pub fn gpu_test() -> MutexGuard<'static, ()> {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let test = std::thread::current().name().unwrap_or("a GPU test").to_owned();
-        if !midnight_bls12_381_cuda::is_gpu_available() {
-            assert!(
-                !gpu_strict(),
-                "{test}: no GPU backend under MIDNIGHT_GPU_STRICT=1 (ICICLE_BACKEND_INSTALL_DIR?)"
-            );
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIPPED {test}: no GPU backend (ICICLE_BACKEND_INSTALL_DIR?); it checked nothing"
-            );
-            return None;
-        }
+        assert!(
+            midnight_bls12_381_cuda::is_gpu_available(),
+            "{test}: no GPU backend (ICICLE_BACKEND_INSTALL_DIR?)"
+        );
+        midnight_proofs::init_gpu_backend().unwrap_or_else(|e| panic!("{test}: {e}"));
         midnight_bls12_381_cuda::settle_calibration();
-        Some(guard)
+        guard
     }
 
     /// The log2 size, at least `k`, from which the routing sends an NTT to the
@@ -167,13 +155,13 @@ mod gpu {
     }
 
     /// Runs `f`, which must do its work on the GPU through this fork's backend
-    /// line: at least one launch of each kind in `kinds`, and no GPU->CPU
-    /// fallback anywhere in the process (fatal under strict mode; this
-    /// catches one without it). Call it under `gpu_test()`'s guard.
+    /// line: at least one launch of each kind in `kinds`. (Nothing moves to
+    /// the CPU on a GPU failure: `f` then fails.) Call it under `gpu_test()`'s
+    /// guard.
     pub fn expect_gpu_ops<T>(kinds: &[OpKind], f: impl FnOnce() -> T) -> T {
         let line = backend::line_id();
         let launches = || kinds.iter().map(|&kind| gpu_op_count(line, kind)).collect::<Vec<_>>();
-        let (before, fallbacks) = (launches(), gpu_fallback_count());
+        let before = launches();
         let out = f();
         for ((kind, before), after) in kinds.iter().zip(before).zip(launches()) {
             assert!(
@@ -181,11 +169,102 @@ mod gpu {
                 "no GPU {kind:?} launched on backend line {line}"
             );
         }
-        assert_eq!(
-            gpu_fallback_count(),
-            fallbacks,
-            "GPU work fell back to the CPU"
-        );
         out
+    }
+
+    /// The controls of a FAULT_INJECTION build of the backend libraries (the
+    /// backend's `scripts/run-fault-injection.sh` builds one; no shipped
+    /// library has them): a test makes the nth CUDA call of a library fail.
+    #[allow(unsafe_code)]
+    pub mod fault {
+        use std::ffi::{c_char, c_int, c_long, c_void, CStr};
+
+        extern "C" {
+            fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        const RTLD_NOW: c_int = 2;
+        const RTLD_NOLOAD: c_int = 4;
+
+        /// One backend library's controls.
+        #[derive(Clone, Copy)]
+        pub struct Library {
+            /// `device`, `field` or `curve`.
+            pub name: &'static str,
+            arm: unsafe extern "C" fn(c_long, c_int) -> c_long,
+            live: unsafe extern "C" fn() -> c_long,
+        }
+
+        impl Library {
+            /// Makes the library's nth CUDA call from now fail with the CUDA
+            /// error `code` (`n == 0` disarms); returns the calls it made
+            /// since the previous arming.
+            pub fn arm(&self, n: c_long, code: c_int) -> c_long {
+                // SAFETY: the counter's own entry, which only sets its counters.
+                unsafe { (self.arm)(n, code) }
+            }
+
+            /// Device allocations the library made and has not released.
+            pub fn live(&self) -> c_long {
+                // SAFETY: reads one counter.
+                unsafe { (self.live)() }
+            }
+        }
+
+        fn library(name: &'static str, file: &CStr, arm: &CStr, live: &CStr) -> Library {
+            // SAFETY: looks up a library the backend already loaded (RTLD_NOLOAD)
+            // and two symbols in it.
+            let (arm, live) = unsafe {
+                let handle = dlopen(file.as_ptr(), RTLD_NOW | RTLD_NOLOAD);
+                assert!(
+                    !handle.is_null(),
+                    "the backend's {name} library is not loaded"
+                );
+                (dlsym(handle, arm.as_ptr()), dlsym(handle, live.as_ptr()))
+            };
+            assert!(
+                !arm.is_null() && !live.is_null(),
+                "the backend's {name} library is not a FAULT_INJECTION build"
+            );
+            // SAFETY: the backend's fault_injection.cu defines the symbols with
+            // these signatures.
+            unsafe {
+                Library {
+                    name,
+                    arm: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(c_long, c_int) -> c_long,
+                    >(arm),
+                    live: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> c_long>(
+                        live,
+                    ),
+                }
+            }
+        }
+
+        /// The three libraries' controls, once the backend is loaded
+        /// (`gpu_test()`); panics unless it is a FAULT_INJECTION build.
+        pub fn libraries() -> [Library; 3] {
+            [
+                library(
+                    "device",
+                    c"libicicle_backend_cuda_device.so",
+                    c"midnight_fault_arm_device",
+                    c"midnight_fault_live_device",
+                ),
+                library(
+                    "field",
+                    c"libicicle_backend_cuda_field_bls12_381.so",
+                    c"midnight_fault_arm_field",
+                    c"midnight_fault_live_field",
+                ),
+                library(
+                    "curve",
+                    c"libicicle_backend_cuda_curve_bls12_381.so",
+                    c"midnight_fault_arm_curve",
+                    c"midnight_fault_live_curve",
+                ),
+            ]
+        }
     }
 }

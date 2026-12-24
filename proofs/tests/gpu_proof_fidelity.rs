@@ -43,17 +43,17 @@
 //! ```text
 //! MIDNIGHT_DEVICE=cpu FIDELITY_DUMP=/tmp/cpu.bin \
 //!   cargo test -p midnight-proofs --release --features gpu --test gpu_proof_fidelity
-//! MIDNIGHT_DEVICE=gpu MIDNIGHT_GPU_STRICT=1 FIDELITY_EXPECT=/tmp/cpu.bin \
+//! MIDNIGHT_DEVICE=gpu FIDELITY_EXPECT=/tmp/cpu.bin \
 //!   cargo test -p midnight-proofs --release --features gpu --test gpu_proof_fidelity
 //! ```
 //! The test also builds without `gpu`, which gives the upstream CPU prover's
 //! bytes.
 //!
-//! Under `MIDNIGHT_GPU_STRICT=1` (how every gate runs) with the GPU in use, the
-//! proofs must also have run on it: this fork's backend line launched MSMs and
-//! NTTs and nothing fell back (op counters). Without strict mode the bytes are
-//! checked whichever device ran, so a GPU that fails falls back to the CPU and
-//! the CPU's bytes are checked.
+//! Where the routing sends the proofs' operations to the GPU (forced GPU
+//! mode, and Auto when the circuit reaches both crossovers), the proofs must
+//! also have run on it: this fork's backend line launched MSMs, NTTs and the
+//! quotient evaluation (op counters). A device mode that needs a GPU it cannot
+//! use fails the test; only `MIDNIGHT_DEVICE=cpu` proves on the CPU.
 
 #![cfg(feature = "committed-instances")]
 
@@ -433,16 +433,14 @@ fn gpu_proof_fidelity() {
         },
     ];
 
-    // Under strict mode the proofs must run on the GPU: in forced GPU mode always,
-    // in Auto mode when K reaches both crossovers (the routing rule, written
-    // out).
+    // The proofs must run on the GPU in forced GPU mode always, and in Auto
+    // mode when K reaches both crossovers (the routing rule, written out).
     #[cfg(feature = "gpu")]
     let on_gpu = {
-        use midnight_bls12_381_cuda::{config::gpu_strict, min_gpu_size, min_ntt_gpu_size};
+        use midnight_bls12_381_cuda::{min_gpu_size, min_ntt_gpu_size};
         let routed = gpu_forced || (1usize << K) >= min_gpu_size().max(min_ntt_gpu_size());
-        gpu_strict()
-            && midnight_bls12_381_cuda::config::device_type()
-                != midnight_bls12_381_cuda::config::DeviceType::Cpu
+        midnight_bls12_381_cuda::config::device_type()
+            != midnight_bls12_381_cuda::config::DeviceType::Cpu
             && routed
     };
     let prove_both = || {
@@ -461,15 +459,6 @@ fn gpu_proof_fidelity() {
     };
     #[cfg(not(feature = "gpu"))]
     let (proof_single, proof_multi) = prove_both();
-
-    #[cfg(feature = "gpu")]
-    {
-        let fallbacks = midnight_bls12_381_cuda::config::gpu_fallback_count();
-        eprintln!("[fidelity] GPU->CPU failure fallbacks while proving: {fallbacks}");
-        if gpu_forced {
-            assert_eq!(fallbacks, 0, "GPU run fell back to CPU");
-        }
-    }
 
     assert_eq!(
         blst_verdict(&params, vk, &single, 1, &proof_single),

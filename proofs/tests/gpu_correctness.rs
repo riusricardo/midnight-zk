@@ -45,7 +45,7 @@ use rand_chacha::ChaCha8Rng;
 /// differs from midnight_curves'.
 #[test]
 fn gpu_forward_ntt_matches_cpu() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k0 = gpu_ntt_k(12);
     for k in [k0, k0 + 2, k0 + 4] {
         let n = 1usize << k;
@@ -75,7 +75,7 @@ fn gpu_forward_ntt_matches_cpu() {
 /// `lagrange_to_coeff` returned (1/n)*forward-NTT instead of the inverse.
 #[test]
 fn gpu_inverse_ntt_matches_cpu_and_roundtrips() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k0 = gpu_ntt_k(12);
     for k in [k0, k0 + 2, k0 + 4] {
         let n = 1usize << k;
@@ -117,7 +117,7 @@ fn gpu_inverse_ntt_matches_cpu_and_roundtrips() {
 /// cached-bases MSM).
 #[test]
 fn gpu_commit_lagrange_matches_blst() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k0 = gpu_msm_k(15);
     for k in [k0, k0 + 1] {
         let mut rng = ChaCha8Rng::seed_from_u64(7 + k as u64);
@@ -146,7 +146,7 @@ fn gpu_commit_lagrange_matches_blst() {
 /// commitments use the downsized bases (not the stale larger-domain cache).
 #[test]
 fn gpu_downsize_invalidates_base_cache() {
-    let Some(_gpu) = gpu_test() else { return };
+    let _gpu = gpu_test();
     let k_small = gpu_msm_k(15);
     let k_big = k_small + 1;
     let mut rng = ChaCha8Rng::seed_from_u64(999);
@@ -374,7 +374,7 @@ mod e2e {
     /// fallback.
     #[test]
     fn gpu_full_proof_verifies() {
-        let Some(_gpu) = gpu_test() else { return };
+        let _gpu = gpu_test();
         let k0 = gpu_msm_k(gpu_ntt_k(12));
         for k in [k0, k0 + 2, k0 + 4] {
             prove_and_verify(k);
