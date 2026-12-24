@@ -7,7 +7,7 @@
 //! `docs/gpu-integration/GPU_QUOTIENT_EVALUATION.md`). The columns stay on the
 //! device: the proving key's extended-domain columns (fixed cosets, permutation
 //! cosets, Lagrange selectors) are uploaded once and reused by every proof with
-//! the key ([`KeyColumns`], within the backend's process-wide budget), and the
+//! the key ([`KeyColumns`], in the backend's cache of key columns), and the
 //! proof's own columns (advice, instance, permutation products, lookup and
 //! trash polynomials) are moved into the extended coset on the device from
 //! their coefficients.
@@ -22,7 +22,7 @@
 //! not express, a device without the memory and any failed GPU call are
 //! errors ([`GpuFailure`]), never a reason to compute it on the CPU.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ff::{Field, PrimeField, WithSmallOrderMulGroup};
 
@@ -36,8 +36,7 @@ use crate::{
             self,
             curves::Fq,
             graph_eval::{
-                self as ge, op, src, CacheReservation, Calc, Column, DeviceColumns, GraphProgram,
-                Limbs, MixedColumns, Src,
+                self as ge, op, src, Calc, Column, GraphProgram, Limbs, MixedColumns, Src,
             },
         },
         is_fq, try_as_fq_slice, try_as_fq_slice_mut, ErrorKind, GpuFailure,
@@ -276,19 +275,17 @@ fn allocate_slots(calcs: &mut [Calc], parts: &mut [Src], num_intermediates: u32)
     slots
 }
 
-/// A proving key's extended-domain columns on the device (fixed cosets,
-/// permutation cosets, l0, l_last, l_active_row), uploaded by the first proof
-/// that needs them and reused by every later proof with the key, until the key
-/// is dropped. Takes a share of the backend's process-wide budget
-/// (`MIDNIGHT_GPU_KEY_CACHE_MB`); a key the budget does not hold is uploaded
-/// from the host by each proof. A clone of the key starts without a copy.
+/// A proving key's place in the backend's cache of key columns: its
+/// extended-domain columns (fixed cosets, permutation cosets, l0, l_last,
+/// l_active_row) are uploaded by the first proof that needs them and read on
+/// the device by every later proof with the key, while the cache holds them.
+/// The cache keeps them within its budget (`MIDNIGHT_GPU_KEY_CACHE_MB`) and
+/// the device's memory, and gives the least recently used set back when
+/// another key or an operation needs the room; a key whose columns are not
+/// cached is read from the host by each proof. Dropping the key removes its
+/// set. A clone of the key starts without one.
 #[derive(Default)]
-pub(crate) struct KeyColumns(Mutex<Option<Arc<CachedKey>>>);
-
-struct CachedKey {
-    columns: DeviceColumns,
-    _reservation: CacheReservation,
-}
+pub(crate) struct KeyColumns(ge::KeySlot);
 
 impl Clone for KeyColumns {
     fn clone(&self) -> Self {
@@ -298,8 +295,7 @@ impl Clone for KeyColumns {
 
 impl std::fmt::Debug for KeyColumns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let cached = self.0.lock().map(|c| c.is_some()).unwrap_or(false);
-        f.debug_struct("KeyColumns").field("cached", &cached).finish()
+        f.debug_struct("KeyColumns").field("cached", &self.0.is_cached()).finish()
     }
 }
 
@@ -316,31 +312,18 @@ fn key_host_columns<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme
         .collect()
 }
 
-/// The key's device columns, uploaded on first use: `None` when the budget
-/// does not hold them (each proof then uploads the key's columns it reads from
-/// the host, a decision made before any GPU call). An upload that fails is the
-/// proof's failure.
+/// The key's device columns, from the backend's cache or uploaded into it:
+/// `None` when the cache cannot hold them (each proof then uploads the key's
+/// columns it reads from the host, a decision made before any GPU call). An
+/// upload that fails is the proof's failure.
 fn key_columns<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, CS>,
-) -> Result<Option<Arc<CachedKey>>, GpuFailure> {
-    // The guarded value is replaced in one assignment, so it is whole even if
-    // a holder of the lock panicked.
-    let mut cached = pk.gpu_columns.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = &*cached {
-        return Ok(Some(c.clone()));
-    }
+) -> Result<Option<Arc<ge::CachedColumns>>, GpuFailure> {
     let host = key_host_columns(pk);
-    let Some(reservation) =
-        ge::reserve_key_cache(ge::device_bytes(pk.vk.domain.extended_len(), host.len()))
-    else {
-        return Ok(None);
-    };
-    let c = Arc::new(CachedKey {
-        columns: ge::upload_columns(&host)?,
-        _reservation: reservation,
-    });
-    *cached = Some(c.clone());
-    Ok(Some(c))
+    let bytes = ge::device_bytes(pk.vk.domain.extended_len(), host.len());
+    Ok(ge::cached_columns(&pk.gpu_columns.0, bytes, || {
+        ge::upload_columns(&host)
+    })?)
 }
 
 /// `F` viewed as `Fq` (the caller checked that `F` is `Fq`).
@@ -768,7 +751,7 @@ where
         let proof_col = |pos: usize| extended.as_ref().map(|e| Column::Device(e, pos));
 
         let key_col = |k: usize| match &key {
-            Some(cached) => Column::Device(&cached.columns, k),
+            Some(cached) => Column::Device(cached, k),
             None => Column::Host(key_host[k]),
         };
         let fixed: Vec<Option<Column>> =
