@@ -597,22 +597,6 @@ fn device_bytes_needed(ext_len: usize, used: &Used, product_base: usize, key_cac
     ge::device_bytes(ext_len, proof + key + 1) + (512 << 20) + MEMORY_MARGIN
 }
 
-/// `need` bytes fit the free memory of the device (`(total, free)`), or the
-/// failure that says which is short.
-fn require_memory(memory: Option<(u64, u64)>, need: u64) -> Result<(), GpuFailure> {
-    match memory {
-        Some((_, free)) if free >= need => Ok(()),
-        Some((_, free)) => Err(GpuFailure::new(
-            ErrorKind::OutOfDeviceMemory,
-            format!("quotient numerator: {need} bytes of device memory needed, {free} free"),
-        )),
-        None => Err(GpuFailure::new(
-            ErrorKind::DeviceUnavailable,
-            "quotient numerator: the device does not report its memory",
-        )),
-    }
-}
-
 /// The proof's polynomial behind auxiliary column `j >= layout.product_base`.
 fn proof_aux_poly<'a, F: PrimeField>(
     layout: &Layout,
@@ -707,8 +691,13 @@ where
     let instance_used: Vec<usize> = (0..n_instance).filter(|&c| used.instance[c]).collect();
 
     let key = key_columns(pk)?;
-    require_memory(
-        ge::device_memory(),
+    // The quotient's working set, reserved in the backend's ledger before the
+    // first device column is made and returned when this function ends, after
+    // the last one is released. Reserved after the key's columns were asked
+    // for, and with no MSM or transform of the prover's own below: an
+    // operation holds one working set and asks for no other meanwhile.
+    let _working = ge::reserve_quotient(
+        domain.extended_k(),
         device_bytes_needed(ext_len, &used, layout.product_base, key.is_some()),
     )?;
 
@@ -1004,17 +993,6 @@ mod tests {
                 "another field, {rows} rows"
             );
         }
-    }
-
-    #[test]
-    fn the_estimate_must_fit_the_free_memory() {
-        assert_eq!(require_memory(Some((u64::MAX, 100)), 100), Ok(()));
-        let kind = |memory, need| require_memory(memory, need).map_err(|e| e.kind());
-        assert_eq!(
-            kind(Some((u64::MAX, 99)), 100),
-            Err(ErrorKind::OutOfDeviceMemory)
-        );
-        assert_eq!(kind(None, 0), Err(ErrorKind::DeviceUnavailable));
     }
 
     #[test]
