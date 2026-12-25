@@ -441,7 +441,27 @@ where
     ///   then checks that the point is on the curve.
     /// - `RawBytesUnchecked`: Reads an uncompressed curve element with
     ///   coordinates in Montgomery form; does not perform any checks
+    ///
+    /// A GPU failure in the transforms of the key's columns is the source of
+    /// the error returned.
     pub fn read<R: io::Read, ConcreteCircuit: Circuit<F>>(
+        reader: &mut R,
+        format: SerdeFormat,
+        #[cfg(feature = "circuit-params")] params: ConcreteCircuit::Params,
+    ) -> io::Result<Self> {
+        error::returning_gpu_failures(|| {
+            Ok(Self::read_impl::<R, ConcreteCircuit>(
+                reader,
+                format,
+                #[cfg(feature = "circuit-params")]
+                params,
+            ))
+        })
+        .unwrap_or_else(|failure| Err(io::Error::other(failure)))
+    }
+
+    /// [`Self::read`], whose GPU operations leave on a failure.
+    fn read_impl<R: io::Read, ConcreteCircuit: Circuit<F>>(
         reader: &mut R,
         format: SerdeFormat,
         #[cfg(feature = "circuit-params")] params: ConcreteCircuit::Params,
