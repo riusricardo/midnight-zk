@@ -287,9 +287,14 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(
         assert_eq!(verdict, Verdict::Accepted, "the proof, {memory}");
     };
     prove("all memory");
+    let key = format!("{pk:?}");
     assert!(
-        format!("{pk:?}").contains("KeyColumns { cached: true }"),
+        key.contains("KeyColumns { cached: true }"),
         "the key's columns are not cached"
+    );
+    assert!(
+        key.contains("extended: OnceLock(<uninit>)"),
+        "a proof on the GPU made the key's extended columns on the host"
     );
     let cosets = 1u64 << (vk.get_domain().extended_k() - k);
     down_to_cosets(circuits.len() as u64, cosets, prove);

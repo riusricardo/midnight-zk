@@ -360,24 +360,15 @@ where
     let fixed_polys: Vec<_> =
         fixed.par_iter().map(|poly| vk.domain.lagrange_to_coeff(poly.clone())).collect();
 
-    let fixed_cosets = fixed_polys
-        .par_iter()
-        .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
-        .collect();
-
     let permutation_pk = assembly.permutation.build_pk::<F>(&vk.domain, &cs.permutation);
 
-    let [l0, l_last, l_active_row] = compute_lagrange_polys(&vk, &cs);
     // Compute the optimized evaluation data structure
     let ev = Evaluator::new(&vk.cs);
     Ok(ProvingKey {
         vk,
-        l0,
-        l_last,
-        l_active_row,
+        extended: Default::default(),
         fixed_values: fixed,
         fixed_polys,
-        fixed_cosets,
         permutation: permutation_pk,
         ev,
         #[cfg(feature = "gpu")]
