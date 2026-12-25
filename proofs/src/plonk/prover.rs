@@ -809,6 +809,7 @@ pub(super) fn compute_h_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitm
                 .collect()
         })
         .collect();
+    let extended = pk.extended();
     super::phase_trace::mark("h_cosets");
 
     // Evaluate the h(X) polynomial
@@ -818,7 +819,7 @@ pub(super) fn compute_h_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitm
         &pk.vk.cs,
         &advice_cosets.iter().map(|a| a.as_slice()).collect::<Vec<_>>(),
         &instance_cosets.iter().map(|i| i.as_slice()).collect::<Vec<_>>(),
-        &pk.fixed_cosets,
+        &extended.fixed,
         challenges,
         *y,
         *beta,
@@ -828,10 +829,10 @@ pub(super) fn compute_h_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitm
         lookups,
         trashcans,
         permutations,
-        &pk.l0,
-        &pk.l_last,
-        &pk.l_active_row,
-        &pk.permutation.cosets,
+        &extended.l0,
+        &extended.l_last,
+        &extended.l_active_row,
+        &extended.permutation,
     )
 }
 

@@ -2,7 +2,7 @@
 
 use super::circuit::{Any, Column};
 use crate::{
-    poly::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
+    poly::{Coeff, LagrangeCoeff, Polynomial},
     utils::{
         helpers::{polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice},
         SerdeFormat,
@@ -20,7 +20,7 @@ pub use keygen::Assembly;
 use midnight_curves::serde::SerdeObject;
 
 use crate::{
-    plonk::permutation::keygen::compute_polys_and_cosets,
+    plonk::permutation::keygen::compute_polys,
     poly::{commitment::PolynomialCommitmentScheme, EvaluationDomain},
     utils::helpers::{byte_length, ProcessedSerdeObject},
 };
@@ -136,7 +136,6 @@ impl<F: PrimeField, CS: PolynomialCommitmentScheme<F>> VerifyingKey<F, CS> {
 pub(crate) struct ProvingKey<F: PrimeField> {
     pub(crate) permutations: Vec<Polynomial<F, LagrangeCoeff>>,
     pub(crate) polys: Vec<Polynomial<F, Coeff>>,
-    pub(crate) cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
 }
 
 impl<F: WithSmallOrderMulGroup<3> + SerdeObject> ProvingKey<F> {
@@ -149,11 +148,10 @@ impl<F: WithSmallOrderMulGroup<3> + SerdeObject> ProvingKey<F> {
         p: &Argument,
     ) -> io::Result<Self> {
         let permutations = read_polynomial_vec(reader, format)?;
-        let (polys, cosets) = compute_polys_and_cosets::<F>(domain, p, &permutations);
+        let polys = compute_polys::<F>(domain, p, &permutations);
         Ok(ProvingKey {
             permutations,
             polys,
-            cosets,
         })
     }
 
@@ -168,8 +166,6 @@ impl<F: WithSmallOrderMulGroup<3> + SerdeObject> ProvingKey<F> {
 impl<F: PrimeField> ProvingKey<F> {
     /// Gets the total number of bytes in the serialization of `self`
     pub(super) fn bytes_length(&self) -> usize {
-        polynomial_slice_byte_length(&self.permutations)
-            + polynomial_slice_byte_length(&self.polys)
-            + polynomial_slice_byte_length(&self.cosets)
+        polynomial_slice_byte_length(&self.permutations) + polynomial_slice_byte_length(&self.polys)
     }
 }

@@ -42,7 +42,7 @@ pub mod bench;
 mod prover;
 mod verifier;
 
-use std::io;
+use std::{io, sync::OnceLock};
 
 pub use circuit::*;
 pub use error::*;
@@ -51,6 +51,7 @@ use ff::{PrimeField, WithSmallOrderMulGroup};
 pub use keygen::*;
 use midnight_curves::serde::SerdeObject;
 pub use prover::*;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 pub use verifier::*;
 
 use crate::poly::commitment::PolynomialCommitmentScheme;
@@ -336,18 +337,53 @@ pub struct PinnedVerificationKey<'a, F: PrimeField, CS: PolynomialCommitmentSche
 #[derive(Clone, Debug)]
 pub struct ProvingKey<F: PrimeField, CS: PolynomialCommitmentScheme<F>> {
     pub(crate) vk: VerifyingKey<F, CS>,
+    /// Made by [`Self::extended`].
+    pub(crate) extended: OnceLock<ExtendedColumns<F>>,
+    pub(crate) fixed_values: Vec<Polynomial<F, LagrangeCoeff>>,
+    pub(crate) fixed_polys: Vec<Polynomial<F, Coeff>>,
+    pub(crate) permutation: permutation::ProvingKey<F>,
+    pub(crate) ev: Evaluator<F>,
+    /// The columns on the device, reused by every proof with this key.
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_columns: gpu_eval::KeyColumns,
+}
+
+/// A proving key's columns on the extended domain, which only the CPU's
+/// quotient reads: several times the key's own size.
+#[derive(Clone, Debug)]
+pub(crate) struct ExtendedColumns<F: PrimeField> {
     pub(crate) l0: Polynomial<F, ExtendedLagrangeCoeff>,
     pub(crate) l_last: Polynomial<F, ExtendedLagrangeCoeff>,
     pub(crate) l_active_row: Polynomial<F, ExtendedLagrangeCoeff>,
-    pub(crate) fixed_values: Vec<Polynomial<F, LagrangeCoeff>>,
-    pub(crate) fixed_polys: Vec<Polynomial<F, Coeff>>,
-    pub(crate) fixed_cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
-    pub(crate) permutation: permutation::ProvingKey<F>,
-    pub(crate) ev: Evaluator<F>,
-    /// The extended-domain columns on the device, reused by every proof with
-    /// this key.
-    #[cfg(feature = "gpu")]
-    pub(crate) gpu_columns: gpu_eval::KeyColumns,
+    pub(crate) fixed: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
+    pub(crate) permutation: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
+}
+
+impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> ProvingKey<F, CS> {
+    /// The key's columns on the extended domain, made when the CPU first
+    /// computes a quotient with this key and kept. The GPU's quotient makes
+    /// its own on the device, from the coefficients.
+    pub(crate) fn extended(&self) -> &ExtendedColumns<F> {
+        if self.extended.get().is_none() {
+            // Not inside the cell's initializer: the transforms wait for the
+            // thread pool, whose threads may take up another proof with this
+            // key meanwhile, and an initializer that is asked again by its own
+            // thread never ends. Two first proofs may each make them.
+            let domain = &self.vk.domain;
+            let extend = |polys: &[Polynomial<F, Coeff>]| {
+                polys.par_iter().map(|poly| domain.coeff_to_extended(poly.clone())).collect()
+            };
+            let [l0, l_last, l_active_row] = compute_lagrange_polys(&self.vk, &self.vk.cs);
+            let _ = self.extended.set(ExtendedColumns {
+                l0,
+                l_last,
+                l_active_row,
+                fixed: extend(&self.fixed_polys),
+                permutation: extend(&self.permutation.polys),
+            });
+        }
+        self.extended.get().expect("set above")
+    }
 }
 
 impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> ProvingKey<F, CS>
@@ -416,27 +452,19 @@ where
             #[cfg(feature = "circuit-params")]
             params,
         )?;
-        let [l0, l_last, l_active_row] = compute_lagrange_polys(&vk, &vk.cs);
         let fixed_values = read_polynomial_vec(reader, format)?;
         let fixed_polys: Vec<_> = fixed_values
             .iter()
             .map(|poly| vk.domain.lagrange_to_coeff(poly.clone()))
-            .collect();
-        let fixed_cosets = fixed_polys
-            .iter()
-            .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
             .collect();
         let permutation =
             permutation::ProvingKey::read(reader, format, &vk.domain, &vk.cs.permutation)?;
         let ev = Evaluator::new(vk.cs());
         Ok(Self {
             vk,
-            l0,
-            l_last,
-            l_active_row,
+            extended: OnceLock::new(),
             fixed_values,
             fixed_polys,
-            fixed_cosets,
             permutation,
             ev,
             #[cfg(feature = "gpu")]

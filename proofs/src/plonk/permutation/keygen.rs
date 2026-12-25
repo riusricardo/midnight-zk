@@ -7,8 +7,7 @@ use super::{Argument, ProvingKey, VerifyingKey};
 use crate::{
     plonk::{Any, Column, Error},
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, ExtendedLagrangeCoeff,
-        LagrangeCoeff, Polynomial,
+        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff, Polynomial,
     },
     utils::arithmetic::parallelize,
 };
@@ -168,7 +167,7 @@ pub(crate) fn build_pk<F: WithSmallOrderMulGroup<3>>(
         });
     }
 
-    // Compute permutation polynomials, convert to coset form.
+    // Compute permutation polynomials.
     let mut permutations = vec![domain.empty_lagrange(); p.columns.len()];
     {
         parallelize(&mut permutations, |o, start| {
@@ -182,12 +181,11 @@ pub(crate) fn build_pk<F: WithSmallOrderMulGroup<3>>(
         });
     }
 
-    let (polys, cosets) = compute_polys_and_cosets::<F>(domain, p, &permutations);
+    let polys = compute_polys::<F>(domain, p, &permutations);
 
     ProvingKey {
         permutations,
         polys,
-        cosets,
     }
 }
 
@@ -250,15 +248,11 @@ pub(crate) fn build_vk<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentSch
     VerifyingKey { commitments }
 }
 
-#[allow(clippy::type_complexity)]
-pub(crate) fn compute_polys_and_cosets<F: WithSmallOrderMulGroup<3>>(
+pub(crate) fn compute_polys<F: WithSmallOrderMulGroup<3>>(
     domain: &EvaluationDomain<F>,
     p: &Argument,
     permutations: &[Polynomial<F, LagrangeCoeff>],
-) -> (
-    Vec<Polynomial<F, Coeff>>,
-    Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
-) {
+) -> Vec<Polynomial<F, Coeff>> {
     let mut polys = vec![domain.empty_coeff(); p.columns.len()];
     {
         parallelize(&mut polys, |o, start| {
@@ -269,15 +263,5 @@ pub(crate) fn compute_polys_and_cosets<F: WithSmallOrderMulGroup<3>>(
             }
         });
     }
-    let mut cosets = vec![domain.empty_extended(); p.columns.len()];
-    {
-        parallelize(&mut cosets, |o, start| {
-            for (x, coset) in o.iter_mut().enumerate() {
-                let i = start + x;
-                let poly = polys[i].clone();
-                *coset = domain.coeff_to_extended(poly);
-            }
-        });
-    }
-    (polys, cosets)
+    polys
 }
