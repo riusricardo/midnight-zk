@@ -496,7 +496,29 @@ where
 
     /// Like [`Self::read`], but fails if the key's `k` exceeds `max_k`,
     /// before allocating anything of that size.
+    ///
+    /// A GPU failure in the transforms of the key's columns is the source of
+    /// the error returned.
     pub fn read_with_max_k<R: io::Read, ConcreteCircuit: Circuit<F>>(
+        reader: &mut R,
+        format: SerdeFormat,
+        max_k: Option<u32>,
+        #[cfg(feature = "circuit-params")] params: ConcreteCircuit::Params,
+    ) -> io::Result<Self> {
+        error::returning_gpu_failures(|| {
+            Ok(Self::read_impl::<R, ConcreteCircuit>(
+                reader,
+                format,
+                max_k,
+                #[cfg(feature = "circuit-params")]
+                params,
+            ))
+        })
+        .unwrap_or_else(|failure| Err(io::Error::other(failure)))
+    }
+
+    /// [`Self::read_with_max_k`], whose GPU operations leave on a failure.
+    fn read_impl<R: io::Read, ConcreteCircuit: Circuit<F>>(
         reader: &mut R,
         format: SerdeFormat,
         max_k: Option<u32>,

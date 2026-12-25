@@ -12,8 +12,9 @@
 //!     cargo test --release --features gpu --test gpu_quotient
 //!
 //! One more test, ignored without a fault-injection build of the backend
-//! libraries, fails the CUDA calls of key generation and of a proof one at a
-//! time: each failure must be returned as the GPU failure it is.
+//! libraries, fails the CUDA calls of key generation, of reading a key and of
+//! a proof one at a time: each failure must be returned as the GPU failure it
+//! is.
 #![cfg(feature = "gpu")]
 
 mod common;
@@ -24,19 +25,23 @@ use midnight_curves::{Bls12, Fq};
 use midnight_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
     gpu_accel::{
-        ErrorKind,
-        backend::diag::{OpKind, release_failure_count},
+        ErrorKind, GpuFailure,
+        backend::{
+            diag::{OpKind, gpu_op_count, release_failure_count},
+            line_id,
+        },
         catch,
     },
     plonk::{
-        Advice, Circuit, Column, ConstraintSystem, Constraints, Error, Expression, Selector,
-        TableColumn, create_proof, keygen_pk, keygen_vk_with_k, prepare,
+        Advice, Circuit, Column, ConstraintSystem, Constraints, Error, Expression, ProvingKey,
+        Selector, TableColumn, create_proof, keygen_pk, keygen_vk_with_k, prepare,
     },
     poly::{
         EvaluationDomain, FftDomain, Rotation,
         kzg::{KZGCommitmentScheme, params::ParamsKZG},
     },
     transcript::{CircuitTranscript, Transcript},
+    utils::SerdeFormat,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -236,6 +241,30 @@ fn permutation_sets(cs: &ConstraintSystem<Fq>) -> (usize, bool) {
     (columns.div_ceil(chunk), columns % chunk != 0)
 }
 
+/// The key as a prover gets it: written, and read back. Reading transforms each
+/// of its columns once, on the GPU: to coefficients, and nothing to the
+/// extended domain.
+fn read_back<C: Circuit<Fq>>(key: &ProvingKey<Fq, Scheme>) -> ProvingKey<Fq, Scheme> {
+    let bytes = key.to_bytes(SerdeFormat::RawBytes);
+    let transforms = || gpu_op_count(line_id(), OpKind::Ntt);
+    let before = transforms();
+    let key = ProvingKey::from_bytes::<C>(
+        &bytes,
+        SerdeFormat::RawBytes,
+        #[cfg(feature = "circuit-params")]
+        Default::default(),
+    )
+    .expect("read the key");
+    let transforms = transforms() - before;
+    let cs = key.get_vk().cs();
+    let columns = cs.num_fixed_columns() + cs.permutation().get_columns().len();
+    assert_eq!(
+        transforms, columns as u64,
+        "transforms, a key of {columns} columns"
+    );
+    key
+}
+
 /// Proves the shape on the GPU and checks the proof with BLST; returns the
 /// shape's permutation sets and the chunks of each LogUp argument for the
 /// caller's claim.
@@ -248,6 +277,7 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const BATCH: usize, const 
     let shape = ShapeCircuit::<EQ, LOOKUPS, BATCH, TRASH> { rows, offset: 3 };
     let vk = keygen_vk_with_k::<_, Scheme, _>(&params, &shape, k).expect("keygen_vk");
     let pk = keygen_pk(vk, &shape).expect("keygen_pk");
+    let pk = read_back::<ShapeCircuit<EQ, LOOKUPS, BATCH, TRASH>>(&pk);
     let vk = pk.get_vk();
     let cs = vk.cs();
     assert_eq!(
@@ -439,11 +469,11 @@ fn fault_sweep<T>(what: &str, run: impl Fn() -> Result<T, Error>, accept: impl F
     assert!(injected > 0, "{what}: no call was failed");
 }
 
-/// The execution rule under failure, for key generation, for a proof of the
-/// shape with every argument (permutation, lookups, trashcans) and for the
-/// domain's forward and inverse transforms: see [`fault_sweep`]. Needs a
-/// FAULT_INJECTION build of the backend libraries and forced GPU mode (in Auto
-/// a size below the crossover is not routed):
+/// The execution rule under failure, for key generation, for reading a key, for
+/// a proof of the shape with every argument (permutation, lookups, trashcans)
+/// and for the domain's forward and inverse transforms: see [`fault_sweep`].
+/// Needs a FAULT_INJECTION build of the backend libraries and forced GPU mode
+/// (in Auto a size below the crossover is not routed):
 ///
 ///   ICICLE_BACKEND_INSTALL_DIR=<fault build> MIDNIGHT_DEVICE=gpu \
 ///     cargo test --release --features gpu --test gpu_quotient -- --ignored
@@ -464,6 +494,28 @@ fn a_failed_gpu_call_fails_the_proof_and_the_next_proof_succeeds() {
     let reference = format!("{vk:?}");
     fault_sweep("keygen", keygen, |pk| {
         assert_eq!(format!("{:?}", pk.get_vk()), reference, "the verifying key")
+    });
+
+    let bytes = pk.to_bytes(SerdeFormat::RawBytes);
+    let read = || {
+        ProvingKey::<Fq, Scheme>::from_bytes::<ShapeCircuit<2, 2, 0, 2>>(
+            &bytes,
+            SerdeFormat::RawBytes,
+            #[cfg(feature = "circuit-params")]
+            (),
+        )
+        .map_err(|e| {
+            // How the ledger tells a GPU failure from a bad key.
+            let source = std::error::Error::source(&e);
+            assert!(source.is_some_and(|s| s.is::<GpuFailure>()), "{e:?}");
+            e.downcast::<Error>().expect("the proofs crate's error")
+        })
+    };
+    fault_sweep("reading a key", read, |pk| {
+        assert!(
+            pk.to_bytes(SerdeFormat::RawBytes) == bytes,
+            "the key read back"
+        )
     });
 
     let public = [Fq::from(shape.x(0, 0))];
