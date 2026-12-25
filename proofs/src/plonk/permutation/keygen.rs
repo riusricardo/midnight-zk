@@ -6,7 +6,7 @@ use rayon::iter::{
 use super::Argument;
 use crate::{
     plonk::{Any, Column, Error},
-    poly::{Coeff, EvaluationDomain, ExtendedLagrangeCoeff, FftDomain, LagrangeCoeff, Polynomial},
+    poly::{Coeff, EvaluationDomain, FftDomain, LagrangeCoeff, Polynomial},
     utils::arithmetic::parallelize,
 };
 
@@ -178,15 +178,11 @@ pub(crate) fn compute_permutations<F: PrimeField>(
     permutations
 }
 
-#[allow(clippy::type_complexity)]
-pub(crate) fn compute_polys_and_cosets<F: PrimeField>(
+pub(crate) fn compute_polys<F: PrimeField>(
     fft_domain: &FftDomain<F>,
     p: &Argument,
     permutations: &[Polynomial<F, LagrangeCoeff>],
-) -> (
-    Vec<Polynomial<F, Coeff>>,
-    Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
-) {
+) -> Vec<Polynomial<F, Coeff>> {
     let domain = fft_domain.domain();
     let mut polys = vec![domain.empty_coeff(); p.columns.len()];
     {
@@ -198,15 +194,5 @@ pub(crate) fn compute_polys_and_cosets<F: PrimeField>(
             }
         });
     }
-    let mut cosets = vec![domain.empty_extended(); p.columns.len()];
-    {
-        parallelize(&mut cosets, |o, start| {
-            for (x, coset) in o.iter_mut().enumerate() {
-                let i = start + x;
-                let poly = polys[i].clone();
-                *coset = fft_domain.coeff_to_extended(poly);
-            }
-        });
-    }
-    (polys, cosets)
+    polys
 }

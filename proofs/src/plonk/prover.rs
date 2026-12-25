@@ -624,6 +624,7 @@ pub(super) fn compute_nu_poly_cpu<F: PrimeField, PCS: PolynomialCommitmentScheme
         .par_iter()
         .map(|poly| fft_domain.coeff_to_extended(poly.clone()))
         .collect();
+    let extended = pk.extended();
     super::phase_trace::mark("h_cosets");
 
     // Evaluate the numerator polynomial nu(X) of the quotient polynomial
@@ -635,7 +636,7 @@ pub(super) fn compute_nu_poly_cpu<F: PrimeField, PCS: PolynomialCommitmentScheme
         &pk.vk.cs,
         &advice_cosets,
         &instance_cosets,
-        &pk.fixed_cosets,
+        &extended.fixed,
         *y,
         *beta,
         *gamma,
@@ -643,10 +644,10 @@ pub(super) fn compute_nu_poly_cpu<F: PrimeField, PCS: PolynomialCommitmentScheme
         *trash_challenge,
         phase1_committed,
         phase2_committed,
-        &pk.l0,
-        &pk.l_last,
-        &pk.l_active_row,
-        &pk.sigmas.cosets,
+        &extended.l0,
+        &extended.l_last,
+        &extended.l_active_row,
+        &extended.permutation,
     )
 }
 

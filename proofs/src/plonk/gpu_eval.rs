@@ -5,15 +5,14 @@
 //! straight-line program per proof, run on every row of the extended domain by
 //! the CUDA backend's graph-evaluation kernel (design: the backend's
 //! `docs/gpu-integration/GPU_QUOTIENT_EVALUATION.md`). The columns stay on the
-//! device: the proving key's extended-domain columns (fixed cosets, permutation
-//! cosets, Lagrange selectors) are uploaded once and reused by every proof with
-//! the key ([`KeyColumns`], in the backend's cache of key columns), and the
-//! proof's own columns (advice, instance, and the phase-1 and phase-2
-//! polynomials the program reads) are moved into the extended coset on the
-//! device from their coefficients. When the device cannot be given the memory
-//! of the extended domain, the backend evaluates the same program one coset of
-//! the circuit's own domain at a time, from the columns' coefficients
-//! (`backend::quotient`): the values are the same.
+//! device, which makes them on the extended domain from their coefficients: the
+//! proving key's (fixed, permutation, Lagrange selectors) once, reused by every
+//! proof with the key ([`KeyColumns`], in the backend's cache of key columns),
+//! and the proof's own (advice, instance, and the phase-1 and phase-2
+//! polynomials the program reads) for each proof. When the device cannot be
+//! given the memory of the extended domain, the backend evaluates the same
+//! program one coset of the circuit's own domain at a time, from the columns'
+//! coefficients (`backend::quotient`): the values are the same.
 //!
 //! Field arithmetic is exact, so each row's value equals the CPU path's
 //! (`Evaluator::evaluate_numerator`) bit for bit even where the program groups
@@ -229,12 +228,12 @@ impl Builder {
 
 /// What a proving key keeps for the GPU's quotient: its place in the backend's
 /// cache of key columns, and the coefficients of its Lagrange selectors, which
-/// the key holds on the extended domain only.
+/// the key does not hold otherwise.
 ///
-/// The first proof that needs the key's columns on the device uploads them, on
-/// the extended domain or, when the quotient runs coset by coset, as
-/// coefficients; every later proof with the key reads them there, while the
-/// cache holds them. The cache keeps them within its budget
+/// The first proof that needs the key's columns on the device uploads their
+/// coefficients, and the device extends them unless the quotient runs coset by
+/// coset; every later proof with the key reads them there, while the cache
+/// holds them. The cache keeps them within its budget
 /// (`MIDNIGHT_GPU_KEY_CACHE_MB`) and the device's memory, and gives the least
 /// recently used set back when another key or an operation needs the room; a
 /// key whose columns are not cached is read from the host by each proof.
@@ -242,8 +241,8 @@ impl Builder {
 #[derive(Default)]
 pub(crate) struct KeyColumns {
     slot: ge::KeySlot,
-    /// l0, l_last and l_active_row as coefficients, made when a quotient first
-    /// runs coset by coset.
+    /// l0, l_last and l_active_row as coefficients, made by the key's first
+    /// quotient.
     selectors: OnceLock<[Vec<Fq>; 3]>,
 }
 
@@ -253,43 +252,33 @@ impl std::fmt::Debug for KeyColumns {
     }
 }
 
-/// The key's columns on the extended domain in their device order: fixed
-/// cosets, permutation cosets, l0, l_last, l_active_row.
-fn key_host_columns<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
-    pk: &ProvingKey<F, PCS>,
-) -> Vec<&[Fq]> {
-    pk.fixed_cosets
-        .iter()
-        .chain(&pk.sigmas.cosets)
-        .chain([&pk.l0, &pk.l_last, &pk.l_active_row])
-        .map(|p| fq(&p[..]))
-        .collect()
-}
-
-/// The coefficients of the columns of [`key_host_columns`], in its order.
+/// The coefficients of the key's columns in their device order: fixed,
+/// permutation, l0, l_last, l_active_row.
 fn key_coefficients<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, PCS>,
 ) -> Vec<&[Fq]> {
-    let selectors = pk.gpu_columns.selectors.get_or_init(|| {
-        // As `compute_lagrange_polys` defines them on the circuit's rows: row
+    let selectors = &pk.gpu_columns.selectors;
+    if selectors.get().is_none() {
+        // On the circuit's rows, as `compute_lagrange_polys` defines them: row
         // 0, the row before the blinding factors, and every row before that.
+        // (Not inside the cell's initializer: see `ProvingKey::extended`.)
         let n = pk.vk.domain.n as usize;
         let last = n - pk.vk.cs.blinding_factors() - 1;
-        [0..1, last..last + 1, 0..last].map(|rows| {
+        let _ = selectors.set([0..1, last..last + 1, 0..last].map(|rows| {
             let mut values = pk.vk.domain.empty_lagrange();
             values[..][rows].fill(F::ONE);
             fq(&pk.fft_domain.lagrange_to_coeff(values)[..]).to_vec()
-        })
-    });
-    let fixed = (0..pk.fixed_cosets.len()).map(PolynomialLabel::Fixed);
-    let sigmas = (0..pk.sigmas.cosets.len()).map(PolynomialLabel::PermutationFixed);
+        }));
+    }
+    let fixed = (0..pk.fixed_values.len()).map(PolynomialLabel::Fixed);
+    let sigmas = (0..pk.sigmas.values.len()).map(PolynomialLabel::PermutationFixed);
     fixed
         .chain(sigmas)
         .map(|label| {
             let poly = pk.phase0_polys.poly(&label);
             fq(&poly.expect("the key's group holds its fixed columns")[..])
         })
-        .chain(selectors.iter().map(|s| &s[..]))
+        .chain(selectors.get().expect("set above").iter().map(|s| &s[..]))
         .collect()
 }
 
@@ -588,7 +577,7 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
             "quotient numerator: the CUDA backend provides no graph evaluation",
         ));
     }
-    let n_pk = pk.sigmas.cosets.len();
+    let n_pk = pk.sigmas.values.len();
     let g_coset = fq_scalar(&domain.g_coset);
     let build = |shift: Fq| build_program(&pk.ev, shift, cs, trace.beta, n_pk);
     let (program, layout) = build(g_coset)?;
@@ -599,7 +588,7 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
         advice.len() == cs.num_advice_columns && instance.len() == cs.num_instance_columns,
         "the trace's columns differ from the constraint system's"
     );
-    let n_fixed = pk.fixed_cosets.len();
+    let n_fixed = pk.fixed_values.len();
     let used = used_columns(
         &program,
         n_fixed,
@@ -647,8 +636,7 @@ pub(crate) fn try_compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme
             program: &|shift| build(shift).expect("built above for another shift").0,
             key: QuotientKey {
                 slot: &pk.gpu_columns.slot,
-                extended: &key_host_columns(pk),
-                coefficients: &|| key_coefficients(pk),
+                coefficients: &key_coefficients(pk),
             },
             circuits: &[columns],
             challenges: &[],

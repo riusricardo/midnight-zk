@@ -276,9 +276,14 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const BATCH: usize, const 
         .expect("create_proof");
         transcript.finalize()
     });
+    let key = format!("{pk:?}");
     assert!(
-        format!("{pk:?}").contains("KeyColumns { cached: true }"),
+        key.contains("KeyColumns { cached: true }"),
         "the key's columns are not cached"
+    );
+    assert!(
+        key.contains("extended: OnceLock(<uninit>)"),
+        "a proof on the GPU made the key's extended columns on the host"
     );
 
     let mut transcript = CircuitTranscript::<Blake2bState>::init_from_bytes(&proof);

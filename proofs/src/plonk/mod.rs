@@ -44,7 +44,7 @@ pub mod bench;
 mod prover;
 mod verifier;
 
-use std::{collections::BTreeMap, hash::Hash, io};
+use std::{collections::BTreeMap, hash::Hash, io, sync::OnceLock};
 
 pub(crate) use absorbed_vk::AbsorbedVk;
 pub use circuit::*;
@@ -324,11 +324,9 @@ pub struct ProvingKey<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
     pub(crate) vk: VerifyingKey<F, PCS>,
     /// The FFTs over the domain of `vk`. Not serialized: built from `vk`.
     pub(crate) fft_domain: FftDomain<F>,
-    pub(crate) l0: Polynomial<F, ExtendedLagrangeCoeff>,
-    pub(crate) l_last: Polynomial<F, ExtendedLagrangeCoeff>,
-    pub(crate) l_active_row: Polynomial<F, ExtendedLagrangeCoeff>,
+    /// Made by [`Self::extended`].
+    pub(crate) extended: OnceLock<ExtendedColumns<F>>,
     pub(crate) fixed_values: Vec<Polynomial<F, LagrangeCoeff>>,
-    pub(crate) fixed_cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
     pub(crate) phase0_polys: argument::prover::KeyGroup<F>,
     pub(crate) sigmas: permutation::Sigmas<F>,
     pub(crate) ev: Evaluator<F>,
@@ -337,10 +335,54 @@ pub struct ProvingKey<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
     /// `FloorPlanner` does not support capture, or the key was deserialized);
     /// in that case the prover falls back to running the shape pass itself.
     pub(crate) region_starts: Option<Vec<crate::circuit::RegionStart>>,
-    /// The extended-domain columns on the device, reused by every proof with
-    /// this key.
+    /// The columns on the device, reused by every proof with this key.
     #[cfg(feature = "gpu")]
     pub(crate) gpu_columns: gpu_eval::KeyColumns,
+}
+
+/// A proving key's columns on the extended domain, which only the CPU's
+/// quotient reads: several times the key's own size.
+#[derive(Debug)]
+pub(crate) struct ExtendedColumns<F: PrimeField> {
+    pub(crate) l0: Polynomial<F, ExtendedLagrangeCoeff>,
+    pub(crate) l_last: Polynomial<F, ExtendedLagrangeCoeff>,
+    pub(crate) l_active_row: Polynomial<F, ExtendedLagrangeCoeff>,
+    pub(crate) fixed: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
+    pub(crate) permutation: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
+}
+
+impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> ProvingKey<F, PCS> {
+    /// The key's columns on the extended domain, made when the CPU first
+    /// computes a quotient with this key and kept. The GPU's quotient makes
+    /// its own on the device, from the coefficients.
+    pub(crate) fn extended(&self) -> &ExtendedColumns<F> {
+        if self.extended.get().is_none() {
+            // Not inside the cell's initializer: the transforms wait for the
+            // thread pool, whose threads may take up another proof with this
+            // key meanwhile, and an initializer that is asked again by its own
+            // thread never ends. Two first proofs may each make them.
+            let extend = |labels: Vec<PolynomialLabel>| {
+                labels
+                    .par_iter()
+                    .map(|label| {
+                        let poly = self.phase0_polys.poly(label);
+                        let poly = poly.expect("the key's group holds its fixed columns");
+                        self.fft_domain.coeff_to_extended(poly.clone())
+                    })
+                    .collect()
+            };
+            let [l0, l_last, l_active_row] =
+                compute_lagrange_polys(&self.vk, &self.fft_domain, &self.vk.cs);
+            let _ = self.extended.set(ExtendedColumns {
+                l0,
+                l_last,
+                l_active_row,
+                fixed: extend((0..self.fixed_values.len()).map(PolynomialLabel::Fixed).collect()),
+                permutation: extend(self.vk.cs.permutation.polynomial_labels()),
+            });
+        }
+        self.extended.get().expect("set above")
+    }
 }
 
 /// The fixed polynomials of a proving key, derived from `fixed_values`, the
@@ -349,25 +391,19 @@ pub struct ProvingKey<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
 /// * the phase-0 group, of [`ConstraintSystem::fixed_polys_labels`], in
 ///   coefficient form; `vk_repr` is the `transcript_repr` of the verifying key
 ///   holding its commitment;
-/// * every fixed column over the extended domain;
-/// * the permutation polynomials in the bases the prover reads them in.
+/// * the permutation polynomials in Lagrange form.
 ///
 /// # Panics
 ///
 /// Panics if `sigmas` does not hold one polynomial per column of the
 /// permutation argument.
-#[allow(clippy::type_complexity)]
 pub(in crate::plonk) fn build_phase0_polys<F: PrimeField>(
     fft_domain: &FftDomain<F>,
     cs: &ConstraintSystem<F>,
     vk_repr: F,
     fixed_values: &[Polynomial<F, LagrangeCoeff>],
     sigmas: Vec<Polynomial<F, LagrangeCoeff>>,
-) -> (
-    argument::prover::KeyGroup<F>,
-    Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
-    permutation::Sigmas<F>,
-) {
+) -> (argument::prover::KeyGroup<F>, permutation::Sigmas<F>) {
     let sigma_labels = cs.permutation.polynomial_labels();
     assert_eq!(
         sigmas.len(),
@@ -379,10 +415,6 @@ pub(in crate::plonk) fn build_phase0_polys<F: PrimeField>(
         .par_iter()
         .map(|poly| fft_domain.lagrange_to_coeff(poly.clone()))
         .collect();
-    let fixed_cosets = fixed_coeffs
-        .par_iter()
-        .map(|poly| fft_domain.coeff_to_extended(poly.clone()))
-        .collect();
 
     let mut group: BTreeMap<_, _> = fixed_coeffs
         .into_iter()
@@ -390,17 +422,12 @@ pub(in crate::plonk) fn build_phase0_polys<F: PrimeField>(
         .map(|(i, poly)| (PolynomialLabel::Fixed(i), poly))
         .collect();
 
-    let (sigma_coeffs, sigma_cosets) =
-        permutation::keygen::compute_polys_and_cosets(fft_domain, &cs.permutation, &sigmas);
+    let sigma_coeffs = permutation::keygen::compute_polys(fft_domain, &cs.permutation, &sigmas);
     group.extend(sigma_labels.into_iter().zip(sigma_coeffs));
 
     (
         argument::prover::KeyGroup::new(group, vk_repr),
-        fixed_cosets,
-        permutation::Sigmas {
-            values: sigmas,
-            cosets: sigma_cosets,
-        },
+        permutation::Sigmas { values: sigmas },
     )
 }
 
@@ -416,8 +443,8 @@ where
 
     /// Gets the total number of bytes in the serialization of `self`
     pub fn bytes_length(&self, format: SerdeFormat) -> usize {
-        // `l0`, `l_last`, `l_active_row`, the fixed polynomials and their
-        // cosets are not written: [`Self::read`] recomputes them.
+        // The fixed polynomials are not written: [`Self::read`] recomputes
+        // them.
         self.vk.bytes_length(format)
             + polynomial_slice_byte_length(&self.fixed_values)
             + polynomial_slice_byte_length(&self.sigmas.values)
@@ -436,7 +463,7 @@ where
         self.vk.write(writer, format)?;
         write_polynomial_slice(&self.fixed_values, writer)?;
         // Only the Lagrange form is written: [`Self::read`] derives the
-        // coefficient form and the cosets from it.
+        // coefficient form from it.
         write_polynomial_slice(&self.sigmas.values, writer)?;
         Ok(())
     }
@@ -492,7 +519,6 @@ where
             ));
         }
         let fft_domain = FftDomain::new(&vk.domain);
-        let [l0, l_last, l_active_row] = compute_lagrange_polys(&vk, &fft_domain, &vk.cs);
         let fixed_values: Vec<_> = read_polynomial_vec(reader, format)?;
         let permutations: Vec<_> = read_polynomial_vec(reader, format)?;
         if permutations.len() != vk.cs.permutation.columns.len() {
@@ -505,7 +531,7 @@ where
                 ),
             ));
         }
-        let (phase0_polys, fixed_cosets, sigmas) = build_phase0_polys(
+        let (phase0_polys, sigmas) = build_phase0_polys(
             &fft_domain,
             &vk.cs,
             vk.transcript_repr,
@@ -516,11 +542,8 @@ where
         Ok(Self {
             vk,
             fft_domain,
-            l0,
-            l_last,
-            l_active_row,
+            extended: OnceLock::new(),
             fixed_values,
-            fixed_cosets,
             phase0_polys,
             sigmas,
             ev,

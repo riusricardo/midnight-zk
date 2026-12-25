@@ -1,7 +1,7 @@
 //! Implementation of permutation argument.
 
 use super::circuit::{Any, Column};
-use crate::poly::{ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
+use crate::poly::{LagrangeCoeff, Polynomial, Rotation};
 
 pub(crate) mod keygen;
 pub(crate) mod prover;
@@ -99,19 +99,15 @@ impl Argument {
     }
 }
 
-/// The permutation polynomials in the two bases the prover reads them in.
+/// The permutation polynomials in Lagrange form.
 ///
 /// The polynomials themselves belong to the proving key's phase-0 group, which
-/// holds them in coefficient form; these are derived from it and cached beside
-/// it by [`crate::plonk::build_phase0_polys`].
+/// holds them in coefficient form ([`crate::plonk::build_phase0_polys`]).
 #[derive(Debug)]
 pub(crate) struct Sigmas<F: PrimeField> {
     /// Evaluations over the domain, read row-wise when computing the
     /// accumulators. This is the form the proving key serializes.
     pub(crate) values: Vec<Polynomial<F, LagrangeCoeff>>,
-    /// Evaluations over the extended domain, read when evaluating the
-    /// numerator of the quotient polynomial.
-    pub(crate) cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
 }
 
 /// The identities of the permutation argument, evaluated at `x`.

@@ -351,20 +351,16 @@ where
 
     let permutations = assembly.permutation.into_permutations::<F>(&vk.domain, &cs.permutation);
     let fft_domain = FftDomain::new(&vk.domain);
-    let (phase0_polys, fixed_cosets, sigmas) =
+    let (phase0_polys, sigmas) =
         super::build_phase0_polys(&fft_domain, &cs, vk.transcript_repr, &fixed, permutations);
 
-    let [l0, l_last, l_active_row] = compute_lagrange_polys(&vk, &fft_domain, &cs);
     // Compute the optimized evaluation data structure
     let ev = Evaluator::new(&vk.cs);
     Ok(ProvingKey {
         vk,
         fft_domain,
-        l0,
-        l_last,
-        l_active_row,
+        extended: Default::default(),
         fixed_values: fixed,
-        fixed_cosets,
         phase0_polys,
         sigmas,
         ev,
