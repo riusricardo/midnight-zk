@@ -174,7 +174,7 @@ impl Builder {
     }
 
     /// The program, whose last calculation writes `result` (the row's value),
-    /// with its intermediates packed into reused slots.
+    /// with its intermediates in shared slots.
     fn finish(mut self, result: Src) -> GraphProgram {
         let last_writes_result = self
             .calcs
@@ -189,86 +189,15 @@ impl Builder {
                 ..Default::default()
             });
         }
-        let slots = allocate_slots(&mut self.calcs, &mut self.parts, self.num_intermediates);
         GraphProgram {
             calcs: self.calcs,
             parts: self.parts,
             constants: self.constants,
             rotations: self.rotations,
-            num_intermediates: slots.max(1),
+            num_intermediates: self.num_intermediates,
         }
+        .share_slots()
     }
-}
-
-/// Calls `f` on every source calculation `c` reads.
-fn for_each_read(c: &mut Calc, parts: &mut [Src], mut f: impl FnMut(&mut Src)) {
-    match c.op {
-        op::ADD | op::SUB | op::MUL => {
-            f(&mut c.a);
-            f(&mut c.b);
-        }
-        op::HORNER => {
-            f(&mut c.a);
-            f(&mut c.c);
-            let start = c.parts_offset as usize;
-            for p in &mut parts[start..start + c.parts_len as usize] {
-                f(p);
-            }
-        }
-        _ => f(&mut c.a),
-    }
-}
-
-/// Renames the intermediates so that they share slots: an intermediate's slot
-/// is free again after its last read. The kernel reads all operands of a
-/// calculation before it writes the target, so the target may take the slot of
-/// an operand read for the last time. Fewer slots mean less scratch per row and
-/// more rows in flight. Returns the number of slots. An intermediate read
-/// before it is written keeps an out-of-range index, which the kernel rejects.
-fn allocate_slots(calcs: &mut [Calc], parts: &mut [Src], num_intermediates: u32) -> u32 {
-    const UNSET: u32 = u32::MAX;
-    let n = num_intermediates as usize;
-    let mut last_read = vec![usize::MAX; n];
-    for (i, c) in calcs.iter_mut().enumerate() {
-        for_each_read(c, parts, |s| {
-            if s.kind == src::INTERMEDIATE && (s.index as usize) < n {
-                last_read[s.index as usize] = i;
-            }
-        });
-    }
-    let last = calcs.len().saturating_sub(1);
-    let mut slot = vec![UNSET; n];
-    let mut free: Vec<u32> = Vec::new();
-    let mut slots = 0u32;
-    let mut released: Vec<usize> = Vec::new();
-    for (i, c) in calcs.iter_mut().enumerate() {
-        released.clear();
-        for_each_read(c, parts, |s| {
-            if s.kind == src::INTERMEDIATE && (s.index as usize) < n {
-                let old = s.index as usize;
-                if last_read[old] == i && slot[old] != UNSET {
-                    released.push(old);
-                }
-                s.index = slot[old];
-            }
-        });
-        released.sort_unstable();
-        released.dedup();
-        free.extend(released.iter().map(|&old| slot[old]));
-        // Every target is an intermediate the builder allocated (below n).
-        let target = c.target as usize;
-        let s = free.pop().unwrap_or_else(|| {
-            slots += 1;
-            slots - 1
-        });
-        slot[target] = s;
-        // Written but never read (and not the row's result): free at once.
-        if last_read[target] == usize::MAX && i != last {
-            free.push(s);
-        }
-        c.target = s;
-    }
-    slots
 }
 
 /// What a proving key keeps for the GPU's quotient: its place in the backend's
@@ -571,22 +500,18 @@ fn used_columns(
         instance: vec![false; n_instance],
         aux: vec![false; n_aux],
     };
-    let mut calcs = program.calcs.clone();
-    let mut parts = program.parts.clone();
-    for c in &mut calcs {
-        for_each_read(c, &mut parts, |s| {
-            let set = match s.kind {
-                src::FIXED => &mut used.fixed,
-                src::ADVICE => &mut used.advice,
-                src::INSTANCE => &mut used.instance,
-                src::AUX => &mut used.aux,
-                _ => return,
-            };
-            // An out-of-range index stays unmarked; the kernel rejects it.
-            if let Some(u) = set.get_mut(s.index as usize) {
-                *u = true;
-            }
-        });
+    for s in program.calcs.iter().flat_map(|c| program.reads(c)) {
+        let set = match s.kind {
+            src::FIXED => &mut used.fixed,
+            src::ADVICE => &mut used.advice,
+            src::INSTANCE => &mut used.instance,
+            src::AUX => &mut used.aux,
+            _ => continue,
+        };
+        // An out-of-range index stays unmarked; the kernel rejects it.
+        if let Some(u) = set.get_mut(s.index as usize) {
+            *u = true;
+        }
     }
     used
 }
@@ -757,12 +682,8 @@ where
 mod tests {
     use super::*;
 
-    fn interm(i: u32) -> Src {
-        Src::indexed(src::INTERMEDIATE, i as usize)
-    }
-
     /// Runs a program on one row with an interpreter over u64 (wrapping
-    /// arithmetic stands in for the field: renaming must not change results).
+    /// arithmetic stands in for the field).
     fn run(p: &GraphProgram, inputs: &[u64]) -> u64 {
         let mut inter = vec![0u64; p.num_intermediates as usize];
         let load = |s: &Src, inter: &[u64]| match s.kind {
@@ -794,82 +715,6 @@ mod tests {
     }
 
     #[test]
-    fn slot_allocation_preserves_results_and_reuses_slots() {
-        // A chain of 40 products of pairs, summed by a final Horner over every
-        // fifth of them (long-lived), as gate programs are shaped.
-        let mut b = Builder::default();
-        let mut horner_parts = Vec::new();
-        let mut acc = Src::column(src::ADVICE, 0, 0);
-        for i in 0..40 {
-            let x = b.mul(acc, Src::column(src::ADVICE, i % 4, 0));
-            let y = b.add(x, Src::column(src::ADVICE, (i + 1) % 4, 0));
-            acc = b.sub(y, x);
-            if i % 5 == 0 {
-                horner_parts.push(acc);
-            }
-            let _dead = b.square(y);
-        }
-        let target = b.fresh();
-        let offset = b.parts.len() as u32;
-        b.parts.extend(horner_parts.iter().copied());
-        b.calcs.push(Calc {
-            op: op::HORNER,
-            target,
-            a: acc,
-            c: Src::column(src::ADVICE, 3, 0),
-            parts_offset: offset,
-            parts_len: horner_parts.len() as u32,
-            ..Default::default()
-        });
-        let unpacked = GraphProgram {
-            calcs: b.calcs.clone(),
-            parts: b.parts.clone(),
-            constants: vec![],
-            rotations: vec![0],
-            num_intermediates: b.num_intermediates,
-        };
-        let packed = b.finish(interm(target));
-        assert!(
-            packed.num_intermediates < unpacked.num_intermediates / 4,
-            "{}",
-            packed.num_intermediates
-        );
-        for inputs in [[1u64, 2, 3, 4], [5, 0, 9, 1 << 40], [u64::MAX, 3, 7, 11]] {
-            assert_eq!(run(&packed, &inputs), run(&unpacked, &inputs));
-        }
-    }
-
-    #[test]
-    fn read_before_write_stays_out_of_range() {
-        // An intermediate never written (1), and one past the program's (2).
-        for read in [1, 2] {
-            let mut calcs = vec![Calc {
-                op: op::STORE,
-                target: 0,
-                a: interm(read),
-                ..Default::default()
-            }];
-            let slots = allocate_slots(&mut calcs, &mut [], 2);
-            assert_eq!(slots, 1);
-            assert!(calcs[0].a.index >= slots, "read of {read}");
-        }
-    }
-
-    #[test]
-    fn a_column_read_does_not_hold_an_intermediate_slot() {
-        // t0 is last read by the second calculation; the third reads advice
-        // column 0, whose index is t0's: t0's slot must be free for t1.
-        let a = |c| Src::column(src::ADVICE, c, 0);
-        let mut b = Builder::default();
-        let t0 = b.add(a(0), a(1));
-        let t1 = b.mul(t0, a(2));
-        let t2 = b.add(a(0), t1);
-        let packed = b.finish(t2);
-        assert_eq!(packed.num_intermediates, 1);
-        assert_eq!(run(&packed, &[2, 3, 5]), 2 + (2 + 3) * 5);
-    }
-
-    #[test]
     fn finish_stores_a_result_no_calculation_ends_with() {
         let a = |c| Src::column(src::ADVICE, c, 0);
         let program = |result: fn(Src, Src) -> Src| {
@@ -880,9 +725,10 @@ mod tests {
             let p = b.finish(result(x, y));
             (p, calcs)
         };
-        // The last calculation's target: nothing appended.
+        // The last calculation's target: nothing appended. x's slot, which
+        // nothing reads after y, is y's.
         let (p, calcs) = program(|_, y| y);
-        assert_eq!(p.calcs.len(), calcs);
+        assert_eq!((p.calcs.len(), p.num_intermediates), (calcs, 1));
         assert_eq!(run(&p, &[2, 3, 5]), 25);
         // An earlier intermediate, and a constant (7 to the interpreter): stored.
         let (p, calcs) = program(|x, _| x);
