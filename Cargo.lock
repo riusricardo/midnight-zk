@@ -1165,7 +1165,7 @@ dependencies = [
 [[package]]
 name = "midnight-bls12-381-cuda"
 version = "0.3.1"
-source = "git+https://github.com/riusricardo/midnight-bls12-381-cuda?branch=main#708081c07be89162b7901da10179688f8de10999"
+source = "git+https://github.com/riusricardo/midnight-bls12-381-cuda?branch=main#57ad7489ed205d46b5fdb62e7a6ad4b61ed38f74"
 dependencies = [
  "ff",
  "group",
