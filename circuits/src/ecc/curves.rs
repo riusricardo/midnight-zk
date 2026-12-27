@@ -114,10 +114,22 @@ impl CircuitCurve for JubjubExtended {
     const NUM_BITS_SUBGROUP: u32 = 252;
 
     fn coordinates(&self) -> Option<(Self::Base, Self::Base)> {
-        Some((self.to_affine().get_u(), self.to_affine().get_v()))
+        let affine = self.to_affine();
+        Some((affine.get_u(), affine.get_v()))
     }
 
     fn from_xy(x: Self::Base, y: Self::Base) -> Option<Self> {
+        // Coordinates that satisfy the curve equation, A x² + y² = 1 + D x² y², are
+        // the point's: the rule of upstream's midnight-circuits 8.0.0-rc.2, taken
+        // from there. The decoding below, this version's own, gives the same point
+        // at the cost of a square root, which a scalar multiplication paid several
+        // times a step. It stays for all other coordinates, whose answer must not
+        // differ from upstream's.
+        let (x2, y2) = (x.square(), y.square());
+        if Self::A * x2 + y2 == Self::Base::ONE + Self::D * x2 * y2 {
+            return Some(JubjubAffine::from_raw_unchecked(x, y).into());
+        }
+
         // The only way to check that the coordinates are in the curve is via
         // the `from_bytes` interface
         // FIXME: change JubJub implementation to get a `from_coords_checked`
@@ -420,5 +432,32 @@ mod tests {
         check::<G1Projective>(false);
         #[cfg(feature = "dev-curves")]
         check::<bn256::G1>(false);
+    }
+
+    /// The coordinates of any point of the curve, of small order too, give that
+    /// point, which is what decoding `y` and the sign of `x` gives. Coordinates
+    /// that are not on the curve have the decoding's answer as well.
+    #[test]
+    fn jubjub_from_xy_agrees_with_the_decoding() {
+        let decode = |x: BlsScalar, y: BlsScalar| {
+            let mut bytes = y.to_bytes_le();
+            bytes[31] |= x.to_bytes_le()[0] << 7;
+            JubjubAffine::from_bytes(bytes).into_option().map(JubjubExtended::from)
+        };
+        let minus_one = -<JubjubExtended as Group>::Scalar::ONE;
+        let mut points = vec![JubjubExtended::identity()];
+        for _ in 0..32 {
+            let p = JubjubExtended::random(rand::rngs::OsRng);
+            // The subgroup's order times `p`: its part of small order.
+            points.extend([p, p * minus_one + p]);
+        }
+        assert!(points.iter().any(|p| bool::from(p.is_small_order() & !p.is_identity())));
+        for p in points {
+            let (x, y) = p.coordinates().unwrap();
+            assert_eq!(JubjubExtended::from_xy(x, y), Some(p));
+            assert_eq!(decode(x, y), Some(p));
+            let x = x + BlsScalar::ONE;
+            assert_eq!(JubjubExtended::from_xy(x, y), decode(x, y));
+        }
     }
 }
