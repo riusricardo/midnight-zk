@@ -178,22 +178,27 @@ mod gpu {
     }
 
     /// Runs `f`, which must evaluate its quotients on the GPU (`evaluations`
-    /// calls when each runs whole), with less and less of the device's memory
-    /// free, down to where every one of them runs one coset at a time, on each
-    /// of its `cosets` cosets. `f` is told the memory, for its messages. Call
-    /// it under `gpu_test()`'s guard.
+    /// calls when each runs whole), as on smaller and smaller devices, down to
+    /// one where every quotient runs one coset at a time, on each of its
+    /// `cosets` cosets, or in parts of one. `f` is told the memory, for its
+    /// messages. Call it under `gpu_test()`'s guard.
     pub fn down_to_cosets(evaluations: u64, cosets: u64, mut f: impl FnMut(&str)) {
         assert!(cosets > 1, "the extended domain is one coset");
         let ledger = memory::ledger().expect("a usable GPU");
-        let mut free = memory::free(ledger.capacity(), ledger.held());
+        let all = ledger.capacity() - ledger.held().fixed;
+        let mut room = all;
         loop {
-            free -= free / 8;
-            let others = memory::free(ledger.capacity(), ledger.held()) - free;
-            let _others = ledger.try_reserve_resident(Resident::Cached, others).expect("free");
+            room -= room / 8;
+            // An operation that needs everything empties the caches, since what
+            // `f` keeps on the device has to fit the room too, and keeps the rest.
+            let _others = ledger
+                .reserve_working(all, all)
+                .expect("nothing is in flight")
+                .keep(Resident::Fixed, all - room);
             let before = gpu_op_count(backend::line_id(), OpKind::GraphEval);
-            f(&format!("{free} bytes free"));
+            f(&format!("{room} bytes of room"));
             let ran = gpu_op_count(backend::line_id(), OpKind::GraphEval) - before;
-            if ran == evaluations * cosets {
+            if ran >= evaluations * cosets {
                 return;
             }
             assert!(ran >= evaluations, "{ran} evaluations of {evaluations}");

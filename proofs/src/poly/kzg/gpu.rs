@@ -1,24 +1,24 @@
 //! The GPU branch of `KZGCommitmentScheme::commit_many`.
 //!
 //! A commitment group with a polynomial that routes to the GPU (by its size,
-//! `should_use_gpu`) is committed against SRS bases kept on the device: `g` for
-//! the coefficient form, `g_lagrange` for the Lagrange form and for both delta
-//! encodings. A delta-encoded polynomial is decoded on the host first, by
-//! prefix sums: with `D_i = Σ_{j≥i} L_j` (the delta bases) and `b` the deltas
-//! of the values `a`, `Σ_i b_i·D_i = Σ_j a_j·L_j`, so the GPU computes the very
-//! point upstream computes against the delta bases (and the double delta
-//! decodes twice). No delta bases go to the device.
+//! `should_use_gpu`) is committed against the SRS bases `g` for the coefficient
+//! form, `g_lagrange` for the Lagrange form and for both delta encodings. They
+//! stay on the device from one group to the next while there is room for them
+//! (`GpuMsmContext::msm_over`). A delta-encoded polynomial is decoded on the
+//! host first, by prefix sums: with `D_i = Σ_{j≥i} L_j` (the delta bases) and
+//! `b` the deltas of the values `a`, `Σ_i b_i·D_i = Σ_j a_j·L_j`, so the GPU
+//! computes the very point upstream computes against the delta bases (and the
+//! double delta decodes twice). No delta bases go to the device.
 //!
 //! The GPU computes its MSMs one after another. In Auto mode, while the process
 //! creates at most one proof, the CPU computes at the same time the share of
 //! the group [`split`](super::split) plans for it, and the polynomials below
 //! the crossover, exactly as upstream does: the encoded values against the
-//! host's bases of their encoding. A GPU failure (the upload, a launch or a
-//! wait) fails the proof ([`GpuFailure`]): the CPU commits what the routing or
-//! the plan gave it before the group started, never a polynomial the GPU
-//! failed.
+//! host's bases of their encoding. A GPU failure fails the proof
+//! ([`GpuFailure`]): the CPU commits what the routing or the plan gave it
+//! before the group started, never a polynomial the GPU failed.
 
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 
 use ff::Field;
 use midnight_bls12_381_cuda::config::{DeviceType, device_type};
@@ -27,7 +27,7 @@ use midnight_curves::pairing::Engine;
 use super::{KZGEngine, commit_msm, params::ParamsKZG, split};
 use crate::{
     gpu_accel::{
-        GpuFailure, GpuMsmContext, PrecomputedBases, backend, projective_to_curve, try_as_fq_slice,
+        GpuFailure, GpuMsmContext, backend, projective_to_curve, try_as_fq_slice,
         try_as_g1_affine_slice,
     },
     poly::{Polynomial, PolynomialBasis, PolynomialRepresentation},
@@ -69,8 +69,15 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
     }
     let host_bases = params.bases::<B>();
     assert!(polynomials.iter().all(|p| host_bases.len() >= p.values.len()));
-    let device_bases = device_bases(params, B::BASIS)?;
+    // The bases the GPU commits against, and their place on the device.
+    let (points, slot) = match B::BASIS {
+        PolynomialBasis::Coeff => (&params.g, &params.g_gpu),
+        _ => (&params.g_lagrange, &params.g_lagrange_gpu),
+    };
+    let points = try_as_g1_affine_slice::<E::G1Affine>(points).expect("E is Bls12");
     let ctx = GpuMsmContext::new()?;
+    // Before the group is timed: the split learns from what MSMs take.
+    ctx.keep_bases(points, slot)?;
 
     // Upstream's commitment of a polynomial, on the CPU: for the polynomials
     // below the crossover and the CPU's planned share.
@@ -79,12 +86,11 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
         // cpu: routed
         commit_msm::<E::G1Affine>(values, &host_bases[..values.len()])
     };
-    // The GPU's commitment of a polynomial, against the device bases.
+    // The GPU's commitment of a polynomial.
     let gpu_commit = |i: usize| -> Result<E::G1, GpuFailure> {
-        let values = &polynomials[i].values;
-        let scalars = gpu_scalars(values, decodes, params.g_lagrange.len(), device_bases);
+        let scalars = gpu_scalars(&polynomials[i].values, decodes, points.len());
         let fq = try_as_fq_slice(&scalars).expect("E is Bls12");
-        let point = ctx.msm_with_device_bases_async(fq, device_bases)?.wait()?;
+        let point = ctx.msm_over(fq, points, slot)?;
         Ok(projective_to_curve::<E::G1Affine>(point))
     };
 
@@ -146,48 +152,21 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
     ))
 }
 
-/// The device copy of the bases a polynomial of `basis` is committed against
-/// on the GPU (`g`, or `g_lagrange` for the Lagrange form and its delta
-/// encodings), uploaded on first use. The upload applies
-/// `MIDNIGHT_MSM_PRECOMPUTE`.
-fn device_bases<E: KZGEngine>(
-    params: &ParamsKZG<E>,
-    basis: PolynomialBasis,
-) -> Result<&PrecomputedBases, GpuFailure> {
-    let (cell, host) = match basis {
-        PolynomialBasis::Coeff => (&params.g_gpu, &params.g),
-        _ => (&params.g_lagrange_gpu, &params.g_lagrange),
-    };
-    cell.get_or_try_init(|| {
-        let ctx = GpuMsmContext::new()?;
-        let bases = try_as_g1_affine_slice::<E::G1Affine>(host).expect("E is Bls12");
-        Ok(ctx.upload_g1_bases(bases)?)
-    })
-}
-
 /// The scalars the GPU commits for `values` (an encoding decoded `decodes`
 /// times): the values themselves, or their Lagrange values over all `n` bases
 /// (zero-padded first, so a short encoding keeps its meaning against the delta
-/// bases, which sum to the end of the domain). Zero-padded to the uploaded size
-/// when the bases are precomputed: such bases serve only MSMs over every base,
-/// and zero scalars leave the point unchanged.
-fn gpu_scalars<F: Field>(
-    values: &[F],
-    decodes: usize,
-    n: usize,
-    device_bases: &PrecomputedBases,
-) -> Vec<F> {
-    let mut scalars = values.to_vec();
-    if decodes > 0 {
-        scalars.resize(n, F::ZERO);
-        for _ in 0..decodes {
-            prefix_sum(&mut scalars);
-        }
+/// bases, which sum to the end of the domain).
+fn gpu_scalars<F: Field>(values: &[F], decodes: usize, n: usize) -> Cow<'_, [F]> {
+    if decodes == 0 {
+        return Cow::Borrowed(values);
     }
-    if device_bases.is_precomputed() && scalars.len() < device_bases.original_size() {
-        scalars.resize(device_bases.original_size(), F::ZERO);
+    let mut scalars = Vec::with_capacity(n);
+    scalars.extend_from_slice(values);
+    scalars.resize(n, F::ZERO);
+    for _ in 0..decodes {
+        prefix_sum(&mut scalars);
     }
-    scalars
+    Cow::Owned(scalars)
 }
 
 /// `v[i] = v[0] + … + v[i]`, in place.

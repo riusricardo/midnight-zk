@@ -13,14 +13,13 @@
 // =============================================================================
 
 pub use backend::{
+    // The place on the device of a commitment key's bases
+    BasesSlot,
     CalibrationReport,
     ErrorKind,
     GpuError,
     GpuFailure,
-    // MSM context, its async handle, and SRS bases on the device
     GpuMsmContext,
-    PrecomputedBases,
-
     Provenance,
 
     // Autotune calibration (GPU/CPU crossovers + MSM window, measured once per
@@ -44,7 +43,6 @@ pub use backend::{
     is_g1_affine,
     min_gpu_size,
     min_ntt_gpu_size,
-    msm::MsmHandle,
     projective_to_curve,
     run_calibration,
     try_as_fq_slice,

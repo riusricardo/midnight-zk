@@ -58,8 +58,6 @@ num-bigint = { workspace = true }
 # Every fork must name it identically: another ref is another Cargo source,
 # and the backend's `links` key forbids two copies in one graph.
 midnight-bls12-381-cuda = { git = "https://github.com/riusricardo/midnight-bls12-381-cuda", branch = "main", version = "0.3.1", optional = true, features = ["curves-v04"] }
-# The device base caches of `ParamsKZG` (fallible lazy initialization).
-once_cell = { version = "1.20", optional = true }
 
 [dev-dependencies]
 assert_matches = "1.5"
@@ -102,7 +100,7 @@ bench-internal = ["criterion"]
 
 # GPU acceleration: every GPU item comes from midnight-bls12-381-cuda, through
 # the gpu_accel module
-gpu = ["midnight-bls12-381-cuda/gpu", "once_cell"]
+gpu = ["midnight-bls12-381-cuda/gpu"]
 
 # One line per proof on stderr with the time of each prover phase
 # (plonk::phase_trace); off, every mark is an empty inline function.

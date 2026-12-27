@@ -5,12 +5,10 @@ use std::{fmt::Debug, io};
 use ff::{Field, PrimeField};
 use group::{Curve, Group, GroupEncoding, UncompressedEncoding, prime::PrimeCurveAffine};
 use midnight_curves::pairing::{Engine, MultiMillerLoop};
-#[cfg(feature = "gpu")]
-use once_cell::sync::OnceCell;
 use rand_core::RngCore;
 
 #[cfg(feature = "gpu")]
-use crate::gpu_accel::PrecomputedBases;
+use crate::gpu_accel::BasesSlot;
 use crate::{
     poly::{PolynomialBasis, PolynomialRepresentation},
     utils::{
@@ -22,9 +20,9 @@ use crate::{
 
 /// These are the public parameters for the polynomial commitment scheme.
 ///
-/// With the `gpu` feature, the bases of `g` and `g_lagrange` are also kept on
-/// the GPU, uploaded the first time a commitment needs them (see
-/// [`super::gpu`]); clones share them and `downsize` drops them.
+/// With the `gpu` feature, `g` and `g_lagrange` have a place on the GPU too,
+/// where the commitments that need them keep them while there is room (see
+/// [`super::gpu`]); clones share it and `downsize` drops it.
 #[derive(Clone)]
 #[cfg_attr(not(feature = "gpu"), derive(Debug))]
 pub struct ParamsKZG<E: Engine> {
@@ -42,18 +40,18 @@ pub struct ParamsKZG<E: Engine> {
     pub(crate) g_lagrange_double_delta: Vec<E::G1Affine>,
     pub(crate) g2: E::G2,
     pub(crate) s_g2: E::G2,
-    /// `g` on the GPU, uploaded on first use.
+    /// The place of `g` on the GPU.
     #[cfg(feature = "gpu")]
-    pub(crate) g_gpu: Arc<OnceCell<PrecomputedBases>>,
-    /// `g_lagrange` on the GPU, uploaded on first use. The delta bases are not
-    /// uploaded: a delta-encoded polynomial is decoded on the host and
-    /// committed against these.
+    pub(crate) g_gpu: Arc<BasesSlot>,
+    /// The place of `g_lagrange` on the GPU. The delta bases have none: a
+    /// delta-encoded polynomial is decoded on the host and committed against
+    /// these.
     #[cfg(feature = "gpu")]
-    pub(crate) g_lagrange_gpu: Arc<OnceCell<PrecomputedBases>>,
+    pub(crate) g_lagrange_gpu: Arc<BasesSlot>,
 }
 
-// GPU builds: the device base caches have no `Debug`, so print the host fields
-// (the SRS vectors by length). Other builds keep upstream's derived `Debug`.
+// GPU builds print the host fields alone, the SRS vectors by length. Other
+// builds keep upstream's derived `Debug`.
 #[cfg(feature = "gpu")]
 impl<E: Engine> Debug for ParamsKZG<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -179,8 +177,7 @@ where
         self.g_lagrange = g_to_lagrange(&self.g, new_k);
         self.g_lagrange_delta = suffix_sum(&self.g_lagrange);
         self.g_lagrange_double_delta = suffix_sum(&self.g_lagrange_delta);
-        // The device bases were uploaded for the old domain and are shared with
-        // clones: start new caches, so this params uploads its own bases.
+        // What the GPU has is the old points', and clones share it.
         #[cfg(feature = "gpu")]
         {
             self.g_gpu = Default::default();

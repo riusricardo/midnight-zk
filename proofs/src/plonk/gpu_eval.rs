@@ -233,10 +233,9 @@ impl Builder {
 /// The first proof that needs the key's columns on the device uploads their
 /// coefficients, and the device extends them unless the quotient runs coset by
 /// coset; every later proof with the key reads them there, while the cache
-/// holds them. The cache keeps them within its budget
-/// (`MIDNIGHT_GPU_KEY_CACHE_MB`) and the device's memory, and gives the least
-/// recently used set back when another key or an operation needs the room; a
-/// key whose columns are not cached is read from the host by each proof.
+/// holds them. The cache gives back what was used least recently when an
+/// operation, another key or a commitment key's bases need the room; a key
+/// whose columns are not cached is read from the host by each proof.
 /// Dropping the key removes its set.
 #[derive(Default)]
 pub(crate) struct KeyColumns {
@@ -1081,7 +1080,10 @@ mod numerator_tests {
         loop {
             free -= free / 8;
             let others = memory::free(ledger.capacity(), ledger.held()) - free;
-            let _others = ledger.try_reserve_resident(Resident::Cached, others).expect("free");
+            let _others = ledger
+                .reserve_working(others, others)
+                .expect("free")
+                .keep(Resident::Cached, others);
             let evals = gpu_op_count(backend::line_id(), OpKind::GraphEval);
             let gpu = try_compute_nu_poly(&pk, &trace)
                 .expect("the GPU numerator in less memory")
