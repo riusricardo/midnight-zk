@@ -833,6 +833,22 @@ impl<C: EdwardsCurve> EccInstructions<C::Base, C> for EccChip<C> {
         point.y.clone()
     }
 
+    fn x(
+        &self,
+        _layouter: &mut impl Layouter<C::Base>,
+        point: &Self::Point,
+    ) -> Result<Self::Coordinate, Error> {
+        Ok(point.x.clone())
+    }
+
+    fn y(
+        &self,
+        _layouter: &mut impl Layouter<C::Base>,
+        point: &Self::Point,
+    ) -> Result<Self::Coordinate, Error> {
+        Ok(point.y.clone())
+    }
+
     fn base_field(&self) -> &impl DecompositionInstructions<C::Base, Self::Coordinate> {
         &self.native_gadget
     }
@@ -1008,25 +1024,6 @@ impl<C: EdwardsCurve> PublicInputInstructions<C::Base, AssignedNativePoint<C>> f
             .iter()
             .try_for_each(|c| self.native_gadget.constrain_as_public_input(layouter, c))
     }
-
-    fn assign_as_public_input(
-        &self,
-        layouter: &mut impl Layouter<C::Base>,
-        p: Value<C::CryptographicGroup>,
-    ) -> Result<AssignedNativePoint<C>, Error> {
-        let (x, y) = p.map(|p| p.into().coordinates().unwrap()).unzip();
-        let x = self.native_gadget.assign_as_public_input(layouter, x)?;
-        let y = self.native_gadget.assign_as_public_input(layouter, y)?;
-
-        // Since the input value will be constrained to be equal to a PI,
-        // the verifier will check the validity of the point out-of-circuit,
-        // so the checks can be skipped.
-        Ok(AssignedNativePoint {
-            x,
-            y,
-            checked_in_subgroup: true,
-        })
-    }
 }
 
 impl<C: EdwardsCurve> PublicInputInstructions<C::Base, AssignedScalarOfNativeCurve<C>>
@@ -1037,11 +1034,22 @@ impl<C: EdwardsCurve> PublicInputInstructions<C::Base, AssignedScalarOfNativeCur
         layouter: &mut impl Layouter<C::Base>,
         assigned: &AssignedScalarOfNativeCurve<C>,
     ) -> Result<Vec<AssignedNative<C::Base>>, Error> {
+        // Express in canonical form before encoding.
+        let nb_bits = C::NUM_BITS_SUBGROUP as usize;
+        let mut bits = assigned.bits.clone();
+        if !assigned.enforced_canonical && bits.len() >= nb_bits {
+            let s = assigned.to_canonical_biguint(layouter, &self.biguint_gadget)?;
+            bits = self.biguint_gadget.to_le_bits(layouter, &s)?;
+        }
+        let zero: AssignedBit<C::Base> = self.native_gadget.assign_fixed(layouter, false)?;
+        for bit in bits.iter().skip(nb_bits) {
+            self.native_gadget.assert_equal(layouter, bit, &zero)?;
+        }
+        bits.resize(nb_bits, zero);
+
         // We aggregate the bits while they fit in a single `AssignedNative`.
         let nb_bits_per_batch = C::Base::NUM_BITS as usize - 1;
-        assigned
-            .bits
-            .chunks(nb_bits_per_batch)
+        bits.chunks(nb_bits_per_batch)
             .map(|chunk| self.native_gadget.assigned_from_le_bits(layouter, chunk))
             .collect()
     }
@@ -1054,16 +1062,6 @@ impl<C: EdwardsCurve> PublicInputInstructions<C::Base, AssignedScalarOfNativeCur
         self.as_public_input(layouter, assigned)?
             .iter()
             .try_for_each(|c| self.native_gadget.constrain_as_public_input(layouter, c))
-    }
-
-    fn assign_as_public_input(
-        &self,
-        layouter: &mut impl Layouter<C::Base>,
-        value: Value<C::ScalarField>,
-    ) -> Result<AssignedScalarOfNativeCurve<C>, Error> {
-        let assigned: AssignedScalarOfNativeCurve<C> = self.assign(layouter, value)?;
-        self.constrain_as_public_input(layouter, &assigned)?;
-        Ok(assigned)
     }
 }
 
@@ -1227,8 +1225,9 @@ impl<C: EdwardsCurve> ArithInstructions<C::Base, AssignedScalarOfNativeCurve<C>>
             C::ScalarField::NUM_BITS,
         )?;
 
-        let r = r.to_biguint(layouter, &self.biguint_gadget)?;
-        let s = s.to_biguint(layouter, &self.biguint_gadget)?;
+        let r = r.to_canonical_biguint(layouter, &self.biguint_gadget)?;
+        let s = s.to_canonical_biguint(layouter, &self.biguint_gadget)?;
+        self.biguint_gadget.assert_non_zero(layouter, &s)?;
         let res_times_s = self.biguint_gadget.mul(layouter, &res, &s)?;
         let reduced_res_times_s =
             reduce_biguint_mod_scalar_order::<C>(layouter, &self.biguint_gadget, &res_times_s)?;

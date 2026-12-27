@@ -401,6 +401,10 @@ where
         layouter: &mut impl Layouter<F>,
         p: &AssignedForeignPoint<F, C, B>,
     ) -> Result<Vec<AssignedNative<F>>, Error> {
+        // The coordinates of the identity are arbitrary, set them to (0, 0).
+        let id = self.assign_fixed(layouter, C::CryptographicGroup::identity())?;
+        let p = &self.select(layouter, &p.is_id, &id, p)?;
+
         let mut pis = [
             self.base_field_chip.as_public_input(layouter, &p.x)?.as_slice(),
             self.base_field_chip.as_public_input(layouter, &p.y)?.as_slice(),
@@ -420,19 +424,6 @@ where
         self.as_public_input(layouter, assigned)?
             .iter()
             .try_for_each(|c| self.native_gadget.constrain_as_public_input(layouter, c))
-    }
-
-    fn assign_as_public_input(
-        &self,
-        layouter: &mut impl Layouter<F>,
-        value: Value<C::CryptographicGroup>,
-    ) -> Result<AssignedForeignPoint<F, C, B>, Error> {
-        // Given our optimized way of constraining a point as public input, we
-        // cannot optimize the direct assignment as PI. We just compose `assign`
-        // with `constrain_as_public_input`.
-        let point = self.assign_without_subgroup_check(layouter, value)?;
-        self.constrain_as_public_input(layouter, &point)?;
-        Ok(point)
     }
 }
 
@@ -966,6 +957,24 @@ where
 
     fn y_coordinate(&self, point: &Self::Point) -> Self::Coordinate {
         point.y.clone()
+    }
+
+    fn x(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        point: &Self::Point,
+    ) -> Result<Self::Coordinate, Error> {
+        self.assert_non_zero(layouter, point)?;
+        Ok(point.x.clone())
+    }
+
+    fn y(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        point: &Self::Point,
+    ) -> Result<Self::Coordinate, Error> {
+        self.assert_non_zero(layouter, point)?;
+        Ok(point.y.clone())
     }
 
     fn base_field(&self) -> &impl DecompositionInstructions<F, Self::Coordinate> {
