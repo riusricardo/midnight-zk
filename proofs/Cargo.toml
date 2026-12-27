@@ -57,7 +57,6 @@ num-bigint = { workspace = true }
 # Both forks must name it identically: another ref is another Cargo source,
 # and the backend's `links` key forbids two copies in one graph.
 midnight-bls12-381-cuda = { git = "https://github.com/riusricardo/midnight-bls12-381-cuda", branch = "main", version = "0.3", optional = true, features = ["curves-v02"] }
-once_cell = { version = "1.20", optional = true }
 
 # Compile-time assertions for memory layout verification
 static_assertions = "1.1"
@@ -117,7 +116,7 @@ trace-all = ["trace-msm", "trace-fft", "trace-phases", "trace-kzg"]
 
 # GPU acceleration: every GPU item comes from midnight-bls12-381-cuda, through
 # the gpu_accel module
-gpu = ["midnight-bls12-381-cuda/gpu", "once_cell"]
+gpu = ["midnight-bls12-381-cuda/gpu"]
 
 [lib]
 bench = false

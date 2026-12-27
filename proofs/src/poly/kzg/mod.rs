@@ -11,6 +11,8 @@ use std::marker::PhantomData;
 
 use midnight_curves::pairing::Engine;
 
+#[cfg(feature = "gpu")]
+mod gpu_bases;
 /// Multiscalar multiplication engines
 pub mod msm;
 /// KZG commitment scheme
@@ -98,12 +100,11 @@ where
         let size = scalars.len();
         assert!(params.g.len() >= size);
 
-        // A commitment routed to the GPU runs over the bases uploaded once.
         #[cfg(feature = "gpu")]
         let result = {
             use crate::{
                 gpu_accel::{fail, should_use_gpu},
-                poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine},
+                poly::kzg::params::is_gpu_engine,
             };
 
             // Engines other than midnight BLS12-381 have no GPU path and are
@@ -111,23 +112,7 @@ where
             if is_gpu_engine::<E>() && should_use_gpu(size) {
                 // On the GPU, or the proof fails: nothing commits on the CPU
                 // in its place.
-                params
-                    .try_get_or_upload_gpu_bases()
-                    .and_then(|db| {
-                        // Precomputed bases (MIDNIGHT_MSM_PRECOMPUTE > 1) only serve MSMs
-                        // of the uploaded size n, so a shorter polynomial (e.g. the n-1
-                        // coefficient opening quotient of `multi_open`, on every proof)
-                        // is zero-padded to n. Zero scalars leave the commitment
-                        // unchanged.
-                        if db.is_precomputed() && size < db.original_size() {
-                            let mut padded = scalars.to_vec();
-                            padded.resize(db.original_size(), E::Fr::ZERO);
-                            try_msm_with_cached_bases::<E::G1Affine>(&padded, db)
-                        } else {
-                            try_msm_with_cached_bases::<E::G1Affine>(scalars, db)
-                        }
-                    })
-                    .unwrap_or_else(|e| fail(e))
+                params.g_gpu.commit(&params.g, scalars).unwrap_or_else(|e| fail(e))
             } else {
                 msm_specific::<E::G1Affine>(scalars, &params.g[..size])
             }
@@ -159,21 +144,18 @@ where
 
         assert!(params.g_lagrange.len() >= size);
 
-        // Use cached GPU Lagrange bases when available
         #[cfg(feature = "gpu")]
         let result = {
             use crate::{
                 gpu_accel::{fail, should_use_gpu},
-                poly::kzg::{msm::try_msm_with_cached_bases, params::is_gpu_engine},
+                poly::kzg::params::is_gpu_engine,
             };
 
             // Engines other than midnight BLS12-381 have no GPU path (see `commit`).
             if is_gpu_engine::<E>() && should_use_gpu(size) {
                 // On the GPU, or the proof fails (see `commit`).
-                params
-                    .try_get_or_upload_gpu_lagrange_bases()
-                    .and_then(|db| try_msm_with_cached_bases::<E::G1Affine>(scalars, db))
-                    .unwrap_or_else(|e| fail(e))
+                let committed = params.g_lagrange_gpu.commit(&params.g_lagrange, scalars);
+                committed.unwrap_or_else(|e| fail(e))
             } else {
                 msm_specific::<E::G1Affine>(scalars, &params.g_lagrange[0..size])
             }

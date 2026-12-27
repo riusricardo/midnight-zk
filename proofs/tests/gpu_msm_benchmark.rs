@@ -1,8 +1,8 @@
 //! GPU MSM timings, and exact MSM checks over degenerate inputs.
 //!
 //! The ignored benchmarks time dense commitments on the GPU and the CPU: each
-//! size runs twice, the first run including the upload of the SRS bases, the
-//! second over the bases already on the device. The tests that are not ignored
+//! size runs twice, the first run putting the SRS bases on the device, the
+//! second finding them there. The tests that are not ignored
 //! compare GPU MSMs with BLST over scalar distributions and repeated bases that
 //! random inputs rarely produce.
 //!
@@ -21,14 +21,13 @@ use ff::Field;
 use group::{Curve, Group};
 use midnight_bls12_381_cuda::{device_type, should_use_gpu};
 use midnight_curves::{Fq as Scalar, G1Affine, G1Projective};
-use midnight_proofs::gpu_accel::GpuMsmContext;
+use midnight_proofs::gpu_accel::{BasesSlot, GpuMsmContext};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 /// Benchmark MSM at a given size, comparing GPU vs CPU
 ///
-/// Uses the provers' path: bases uploaded in Montgomery form, then the async
-/// MSM over them This is the same path KZG uses for polynomial commitments.
+/// Uses the provers' path: MSMs over bases that stay on the device.
 ///
 /// Runs GPU MSM twice:
 /// - First run: includes base upload to GPU memory (warmup)
@@ -44,23 +43,15 @@ fn benchmark_msm(size: usize, ctx: &GpuMsmContext) -> (f64, f64, f64, f64) {
         (0..size).map(|_| G1Projective::random(&mut rng)).collect();
     let points: Vec<G1Affine> = points_proj.iter().map(|p| p.to_affine()).collect();
 
-    // Optimized path: upload bases in Montgomery form (zero-copy conversion)
+    // Run 1: the MSM that puts the bases on the device
+    let slot = BasesSlot::new();
     let warmup_start = Instant::now();
-    let device_bases = ctx.upload_g1_bases(&points).expect("Failed to upload bases");
-
-    // Run 1: First MSM with freshly uploaded bases
-    let _ = ctx
-        .msm_with_device_bases_async(&scalars, &device_bases)
-        .and_then(|h| h.wait())
-        .expect("GPU MSM failed");
+    let _ = ctx.msm_over(&scalars, &points, &slot).expect("GPU MSM failed");
     let gpu_warmup = warmup_start.elapsed().as_secs_f64() * 1000.0;
 
     // Run 2: GPU with cached bases (accurate performance measurement)
     let gpu_start = Instant::now();
-    let gpu_result = ctx
-        .msm_with_device_bases_async(&scalars, &device_bases)
-        .and_then(|h| h.wait())
-        .expect("GPU MSM failed");
+    let gpu_result = ctx.msm_over(&scalars, &points, &slot).expect("GPU MSM failed");
     let gpu_time = gpu_start.elapsed().as_secs_f64() * 1000.0;
 
     // Benchmark CPU MSM (BLST)
@@ -247,7 +238,7 @@ fn gpu_msm_correctness_degenerate_scalars() {
     let points_proj: Vec<G1Projective> =
         (0..size).map(|_| G1Projective::random(&mut rng)).collect();
     let points: Vec<G1Affine> = points_proj.iter().map(|p| p.to_affine()).collect();
-    let device_bases = ctx.upload_g1_bases(&points).expect("Failed to upload bases");
+    let slot = BasesSlot::new();
 
     let one = Scalar::ONE;
     let some = Scalar::random(&mut rng);
@@ -267,10 +258,7 @@ fn gpu_msm_correctness_degenerate_scalars() {
     ];
 
     for (name, scalars) in cases {
-        let gpu_result = ctx
-            .msm_with_device_bases_async(&scalars, &device_bases)
-            .and_then(|h| h.wait())
-            .expect("GPU MSM failed");
+        let gpu_result = ctx.msm_over(&scalars, &points, &slot).expect("GPU MSM failed");
         let cpu_result = G1Projective::multi_exp(&points_proj, &scalars);
         assert_eq!(
             gpu_result, cpu_result,
@@ -305,14 +293,11 @@ fn gpu_msm_correctness_duplicate_points() {
         points_proj[i] = points_proj[size / 2];
     }
     let points: Vec<G1Affine> = points_proj.iter().map(|p| p.to_affine()).collect();
-    let device_bases = ctx.upload_g1_bases(&points).expect("Failed to upload bases");
+    let slot = BasesSlot::new();
 
     // Case 1: random scalars over duplicated points
     let scalars: Vec<Scalar> = (0..size).map(|_| Scalar::random(&mut rng)).collect();
-    let gpu = ctx
-        .msm_with_device_bases_async(&scalars, &device_bases)
-        .and_then(|h| h.wait())
-        .expect("GPU MSM failed");
+    let gpu = ctx.msm_over(&scalars, &points, &slot).expect("GPU MSM failed");
     let cpu = G1Projective::multi_exp(&points_proj, &scalars);
     assert_eq!(gpu, cpu, "duplicate-points random-scalar mismatch");
 
@@ -321,10 +306,7 @@ fn gpu_msm_correctness_duplicate_points() {
     let s = Scalar::random(&mut rng);
     let neg_s = -s;
     let scalars2: Vec<Scalar> = (0..size).map(|i| if i % 2 == 0 { s } else { neg_s }).collect();
-    let gpu2 = ctx
-        .msm_with_device_bases_async(&scalars2, &device_bases)
-        .and_then(|h| h.wait())
-        .expect("GPU MSM failed");
+    let gpu2 = ctx.msm_over(&scalars2, &points, &slot).expect("GPU MSM failed");
     let cpu2 = G1Projective::multi_exp(&points_proj, &scalars2);
     assert_eq!(gpu2, cpu2, "duplicate-points +/-s mismatch");
 
@@ -332,7 +314,7 @@ fn gpu_msm_correctness_duplicate_points() {
 }
 
 /// Profiling test - runs a single MSM at K specified by PROFILE_K env var
-/// Uses the provers' path (upload_g1_bases, then the async MSM over them)
+/// Uses the provers' path (MSMs over bases that stay on the device)
 /// Use with: PROFILE_K=16 ncu --set full
 /// ./target/release/deps/gpu_msm_benchmark-* profile_msm_single
 #[test]
@@ -359,26 +341,20 @@ fn profile_msm_single() {
     let ctx = GpuMsmContext::new().expect("Failed to create GPU context");
     let _ = ctx.warmup();
 
-    // Upload bases in Montgomery form (zero-copy)
-    println!("Uploading bases to GPU (Montgomery form)...");
+    println!("Putting the bases on the GPU...");
+    let slot = BasesSlot::new();
     let upload_start = Instant::now();
-    let device_bases = ctx.upload_g1_bases(&points).expect("Failed to upload bases");
+    assert!(ctx.keep_bases(&points, &slot).expect("Failed to upload bases"));
     println!("Bases uploaded in {:?}", upload_start.elapsed());
 
     // Warmup run (cached bases)
     println!("Warmup run...");
-    let _ = ctx
-        .msm_with_device_bases_async(&scalars, &device_bases)
-        .and_then(|h| h.wait())
-        .expect("GPU MSM failed");
+    let _ = ctx.msm_over(&scalars, &points, &slot).expect("GPU MSM failed");
 
     // Profiled run (cached bases, warmed up)
     println!("Profiled run (bases cached, kernel warmed up)...");
     let start = Instant::now();
-    let result = ctx
-        .msm_with_device_bases_async(&scalars, &device_bases)
-        .and_then(|h| h.wait())
-        .expect("GPU MSM failed");
+    let result = ctx.msm_over(&scalars, &points, &slot).expect("GPU MSM failed");
     let elapsed = start.elapsed();
 
     println!("MSM completed in {:?}", elapsed);

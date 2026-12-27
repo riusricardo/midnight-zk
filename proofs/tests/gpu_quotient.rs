@@ -335,7 +335,7 @@ fn prove_shape<const EQ: usize, const LOOKUPS: usize, const TRASH: usize>(
 /// than the smallest batch of an MSM, which every proof needs.
 #[test]
 fn gates_only() {
-    assert_eq!(prove_shape::<0, 0, 0>(1, 15), (0, false));
+    assert_eq!(prove_shape::<0, 0, 0>(1, 16), (0, false));
 }
 
 #[test]

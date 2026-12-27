@@ -9,21 +9,13 @@ use midnight_curves::{
 };
 use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
 
+use super::params::ParamsVerifierKZG;
 // GPU types via bridge module (single import point)
 #[cfg(feature = "gpu")]
 use crate::gpu_accel::{
     fail, is_g1_affine, projective_to_curve, should_use_gpu, try_as_fq_slice,
-    try_as_g1_affine_slice, GpuFailure, GpuMsmContext, MsmHandle, PrecomputedBases,
+    try_as_g1_affine_slice, GpuMsmContext,
 };
-
-#[cfg(feature = "gpu")]
-/// An MSM context on the process's GPU, or why the GPU cannot be used. Cheap:
-/// the backend decides once per process whether the GPU can be used.
-pub(crate) fn try_get_msm_context() -> Result<GpuMsmContext, GpuFailure> {
-    GpuMsmContext::new().map_err(GpuFailure::from)
-}
-
-use super::params::ParamsVerifierKZG;
 use crate::{
     poly::{
         commitment::{Guard, PolynomialCommitmentScheme},
@@ -120,26 +112,6 @@ where
     }
 }
 
-#[cfg(feature = "gpu")]
-/// The MSM of `coeffs` over bases already on the GPU, or the GPU's failure:
-/// the primitive of the commitments' GPU path. The caller routed this MSM to
-/// the GPU, so `C` is midnight's G1 (anything else is a bug of the caller and
-/// panics).
-pub fn try_msm_with_cached_bases<C: CurveAffine + 'static>(
-    coeffs: &[C::Scalar],
-    device_bases: &PrecomputedBases,
-) -> Result<C::Curve, GpuFailure>
-where
-    C::Scalar: ff::PrimeField + 'static,
-{
-    assert!(is_g1_affine::<C>(), "a GPU MSM over another curve");
-    let fq_coeffs = try_as_fq_slice(coeffs).expect("the scalars of midnight's G1");
-
-    let ctx = try_get_msm_context()?;
-    let handle = ctx.msm_with_device_bases_async(fq_coeffs, device_bases)?;
-    Ok(projective_to_curve::<C>(handle.wait()?))
-}
-
 /// Wrapper over the MSM function to use the blstrs underlying function, with
 /// optional GPU acceleration.
 ///
@@ -148,8 +120,7 @@ where
 /// This is the MSM over bases given by the caller: the verification
 /// accumulator (`MSMKZG::eval()`) and the commitments the routing sends to
 /// the CPU. SRS commitments routed to the GPU (`commit()` /
-/// `commit_lagrange()`) use the bases already uploaded
-/// (`try_msm_with_cached_bases()`).
+/// `commit_lagrange()`) use the bases kept for them (`GpuBases`).
 ///
 /// A BLS12-381 MSM at or above the GPU threshold (`should_use_gpu`) runs on
 /// the GPU, over the bases converted to affine. It completes there or fails
@@ -181,8 +152,8 @@ pub fn msm_specific<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) ->
             C::Curve::batch_normalize(bases, &mut affine);
             let bases_affine = try_as_g1_affine_slice(&affine).expect("C is midnight's G1Affine");
 
-            let res = try_get_msm_context()
-                .and_then(|ctx| Ok(ctx.msm(fq_coeffs, bases_affine)?))
+            let res = GpuMsmContext::new()
+                .and_then(|ctx| ctx.msm(fq_coeffs, bases_affine))
                 .unwrap_or_else(|e| fail(e));
 
             #[cfg(feature = "trace-msm")]
@@ -323,56 +294,4 @@ where
 
         bool::from(E::multi_miller_loop(&terms[..]).final_exponentiation().is_identity())
     }
-}
-
-// =============================================================================
-// Async MSM API
-// =============================================================================
-
-#[cfg(feature = "gpu")]
-/// Launch an MSM using pre-uploaded GPU bases
-///
-/// Returns a handle that completes to the result when waited.
-/// The backend completes the MSM before the launch returns (its final window
-/// combination runs on the host), so the handle defers only the copy of the
-/// result back: it does not overlap CPU work with the MSM.
-///
-/// # Arguments
-/// * `coeffs` - Scalars for MSM computation
-/// * `device_bases` - Pre-uploaded GPU bases (from
-///   ParamsKZG::try_get_or_upload_gpu_bases)
-///
-/// # Returns
-/// Handle that completes to C::Curve when waited
-///
-/// # Example
-/// ```rust,ignore
-/// // Launch the MSMs
-/// let handles: Vec<_> = polynomials.iter()
-///     .map(|poly| msm_with_cached_bases_async(&poly.values, &device_bases))
-///     .collect::<Result<_, _>>()?;
-///
-/// // Wait for all commitments
-/// let commitments: Vec<_> = handles.into_iter()
-///     .map(|h| h.wait())
-///     .collect::<Result<_, _>>()?;
-/// ```
-pub fn msm_with_cached_bases_async<C: CurveAffine + 'static>(
-    coeffs: &[C::Scalar],
-    device_bases: &PrecomputedBases,
-) -> Result<MsmHandle, GpuFailure>
-where
-    C::Scalar: ff::PrimeField + 'static,
-{
-    #[cfg(feature = "trace-msm")]
-    eprintln!(
-        "[MSM-ASYNC] Launching async MSM with {} points",
-        coeffs.len()
-    );
-
-    // The caller routed this MSM to the GPU, so its scalars are midnight's.
-    let fq_coeffs = try_as_fq_slice(coeffs).expect("the scalars of midnight's G1");
-
-    let ctx = try_get_msm_context()?;
-    Ok(ctx.msm_with_device_bases_async(fq_coeffs, device_bases)?)
 }
