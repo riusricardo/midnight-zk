@@ -1165,7 +1165,7 @@ dependencies = [
 [[package]]
 name = "midnight-bls12-381-cuda"
 version = "0.3.1"
-source = "git+https://github.com/riusricardo/midnight-bls12-381-cuda?branch=main#57ad7489ed205d46b5fdb62e7a6ad4b61ed38f74"
+source = "git+https://github.com/riusricardo/midnight-bls12-381-cuda?branch=main#cf8b279b12fe97546e4068552cf582386ba28673"
 dependencies = [
  "ff",
  "group",
@@ -1175,7 +1175,6 @@ dependencies = [
  "libc",
  "midnight-curves",
  "once_cell",
- "rayon",
  "static_assertions",
  "tracing",
 ]
@@ -1254,7 +1253,6 @@ dependencies = [
  "midnight-curves",
  "midnight-zk-stdlib",
  "num-bigint",
- "once_cell",
  "proptest",
  "rand 0.8.7",
  "rand_chacha",
