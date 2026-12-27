@@ -7,12 +7,13 @@
 //! commits to the same point as the values it encodes (a short one: as its
 //! values with the last repeated to the end of the domain). Its route is
 //! checked: in forced GPU mode every MSM runs on the GPU. In Auto mode a group
-//! gives the CPU a share planned from costs the process measures, and a class
-//! of MSMs the CPU has not run yet is probed with one MSM of a group of at
-//! least four, so the first group a process commits puts exactly one MSM on the
-//! CPU. Hence a binary of its own. Below the MSM crossover Auto mode commits on
-//! the CPU and forced GPU mode on the GPU. Parameters downsized after a GPU
-//! commitment commit with the smaller domain's bases.
+//! gives the CPU a share planned from costs the process measures. The first
+//! group of a class is all the GPU's, while the CPU is timed on a sample of it;
+//! of the next the CPU has a share if it is quick at them, as at columns of
+//! zeros but for a few values. Hence a binary of its own. Below the MSM
+//! crossover Auto mode commits on the CPU and forced GPU mode on the GPU.
+//! Parameters downsized after a GPU commitment commit with the smaller domain's
+//! bases.
 //!
 //!   ICICLE_BACKEND_INSTALL_DIR=<install> \
 //!     cargo test --release --features gpu --test gpu_commit_paths
@@ -94,18 +95,38 @@ fn commitments_equal_blst_on_every_path() {
 
     let before = gpu_msms();
     assert_eq!(commit(&params, &polys), want, "a group of {GROUP}");
-    let on_gpu = gpu_msms() - before;
-    if device_type() == DeviceType::Auto {
+    assert_eq!(
+        gpu_msms() - before,
+        GROUP as u64,
+        "every MSM of the first group on the GPU"
+    );
+
+    // Zeros but for a value: the CPU is quick at them, and there are enough of
+    // them for it to help however fast the GPU is.
+    const SPARSE: usize = 40;
+    let sparse: Vec<Polynomial<Fq, LagrangeCoeff>> = (0..SPARSE)
+        .map(|i| {
+            let mut values = vec![Fq::ZERO; 1 << k];
+            values[7 * i + 1] = Fq::from(i as u64 + 2);
+            domain.lagrange_from_vec(values)
+        })
+        .collect();
+    let sparse_want: Vec<G1Projective> =
+        sparse.iter().map(|p| blst_commit_lagrange(&params, p)).collect();
+
+    for timed in [false, true] {
+        let before = gpu_msms();
         assert_eq!(
-            on_gpu,
-            GROUP as u64 - 1,
-            "Auto: the first group probes the CPU with one MSM"
+            commit(&params, &sparse),
+            sparse_want,
+            "sparse, timed: {timed}"
         );
-    } else {
-        assert_eq!(
-            on_gpu, GROUP as u64,
-            "forced GPU: every MSM of the group on the GPU"
-        );
+        let on_gpu = gpu_msms() - before;
+        if timed && device_type() == DeviceType::Auto {
+            assert!(on_gpu < SPARSE as u64, "Auto: the CPU has no share");
+        } else {
+            assert_eq!(on_gpu, SPARSE as u64, "sparse, timed: {timed}");
+        }
     }
 
     // The delta encodings commit to the points of the values they encode.

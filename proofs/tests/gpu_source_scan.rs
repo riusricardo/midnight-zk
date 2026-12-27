@@ -31,7 +31,8 @@ const CPU_CALLS: &[&str] = &[
 ///
 /// - `routed`: the routing or a group's plan named the CPU before any GPU call
 ///   (CPU mode, Auto below the threshold, a type without a GPU path, the CPU's
-///   planned share, a build without `gpu`); never reached after a GPU error;
+///   planned share or the sample it is timed on, a build without `gpu`); never
+///   reached after a GPU error;
 /// - `definition`: inside the CPU implementation itself.
 const CPU_SITES: &[(&str, &str, usize)] = &[
     ("plonk/prover.rs", "definition", 1),

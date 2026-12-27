@@ -12,9 +12,11 @@
 //! For each class the process keeps a running estimate of the time one MSM
 //! takes on each device, updated after every batch, and the plan moves to the
 //! CPU the MSMs it is relatively best at, as long as that shortens the batch. A
-//! class the CPU has not run yet is measured by giving the CPU one of its MSMs,
-//! in a batch of at least [`PROBE_MIN_BATCH`] where the CPU has nothing else to
-//! do.
+//! class the CPU has not run yet is measured in a batch of at least
+//! [`PROBE_MIN_BATCH`] where the CPU has nothing else to do: it is timed on a
+//! sample of one of the MSMs ([`time_on_sample`]) while the GPU computes them
+//! all. A whole MSM is no measure to take: for a large circuit it can hold the
+//! batch up for longer than the rest of the proof takes.
 //!
 //! The CPU takes a share only while the process creates at most one proof
 //! (`create_proof` holds a [`proof_in_flight`] guard). Proofs created at once,
@@ -27,14 +29,17 @@ use std::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ff::Field;
 use midnight_curves::Fq;
 
-/// Smallest batch in which an unmeasured class is probed on the CPU.
+/// Smallest batch in which the CPU is timed on an unmeasured class.
 pub(crate) const PROBE_MIN_BATCH: usize = 4;
+
+/// The most terms the CPU is timed on.
+const SAMPLE: usize = 1 << 14;
 
 /// Weight of a new measurement in the running estimates.
 const WEIGHT: f64 = 0.3;
@@ -123,17 +128,36 @@ fn estimates_of(classes: &[MsmClass]) -> Vec<Estimate> {
         .collect()
 }
 
-/// Which MSMs of a batch of these classes the CPU computes (`true`).
-pub(crate) fn plan(classes: &[MsmClass]) -> Vec<bool> {
+/// What the CPU does while the GPU computes a batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Share {
+    /// The MSMs the CPU computes (`true`); the GPU computes the others.
+    pub(crate) on_cpu: Vec<bool>,
+    /// The MSM of an unmeasured class that the CPU is timed on.
+    pub(crate) probe: Option<usize>,
+}
+
+impl Share {
+    /// Nothing: the GPU computes all `n` MSMs.
+    pub(crate) fn none(n: usize) -> Self {
+        Share {
+            on_cpu: vec![false; n],
+            probe: None,
+        }
+    }
+}
+
+/// The CPU's share of a batch of these classes.
+pub(crate) fn plan(classes: &[MsmClass]) -> Share {
     plan_with(&estimates_of(classes))
 }
 
 /// [`plan`] for given per-MSM estimates.
-pub(crate) fn plan_with(estimates: &[Estimate]) -> Vec<bool> {
+pub(crate) fn plan_with(estimates: &[Estimate]) -> Share {
     let n = estimates.len();
-    let mut on_cpu = vec![false; n];
+    let mut share = Share::none(n);
     if n < 2 {
-        return on_cpu;
+        return share;
     }
     // GPU time of each MSM; an unmeasured one counts as the batch's mean.
     let known: Vec<f64> = estimates.iter().filter_map(|e| e.gpu).collect();
@@ -157,18 +181,31 @@ pub(crate) fn plan_with(estimates: &[Estimate]) -> Vec<bool> {
             if c.max(g) >= cpu_total.max(gpu_total) {
                 break;
             }
-            on_cpu[i] = true;
+            share.on_cpu[i] = true;
             (cpu_total, gpu_total) = (c, g);
         }
     }
-    // Probe an unmeasured class when the CPU would otherwise be idle.
-    if n >= PROBE_MIN_BATCH
-        && !on_cpu.contains(&true)
-        && let Some(i) = (0..n).rev().find(|&i| estimates[i].cpu.is_none())
-    {
-        on_cpu[i] = true;
+    // Time the CPU on an unmeasured class when it would otherwise be idle.
+    if n >= PROBE_MIN_BATCH && !share.on_cpu.contains(&true) {
+        share.probe = (0..n).rev().find(|&i| estimates[i].cpu.is_none());
     }
-    on_cpu
+    share
+}
+
+/// The time `msm` takes on the CPU for these terms, from a sample of at most
+/// [`SAMPLE`] of them. The step between them is odd, so that a column whose
+/// rows repeat with a power of two is sampled as sparse as it is.
+pub(crate) fn time_on_sample<S: Copy, B: Copy, R>(
+    scalars: &[S],
+    bases: &[B],
+    msm: impl FnOnce(&[S], &[B]) -> R,
+) -> Duration {
+    let step = scalars.len().div_ceil(SAMPLE) | 1;
+    let terms = scalars.iter().zip(bases).step_by(step);
+    let (sample, sample_bases): (Vec<S>, Vec<B>) = terms.map(|(s, b)| (*s, *b)).unzip();
+    let start = Instant::now();
+    std::hint::black_box(msm(&sample, &sample_bases));
+    start.elapsed().mul_f64(scalars.len() as f64 / sample.len().max(1) as f64)
 }
 
 fn blend(old: Option<f64>, new: f64) -> f64 {
@@ -220,8 +257,8 @@ mod tests {
         Estimate { cpu, gpu }
     }
 
-    fn cpu_count(plan: &[bool]) -> usize {
-        plan.iter().filter(|c| **c).count()
+    fn cpu_count(share: &Share) -> usize {
+        share.on_cpu.iter().filter(|c| **c).count()
     }
 
     #[test]
@@ -252,24 +289,78 @@ mod tests {
         estimates[2] = est(Some(1.0), Some(1.0));
         estimates[4] = est(Some(1.0), Some(1.0));
         let plan = plan_with(&estimates);
-        assert!(plan[2] && plan[4]);
+        assert!(plan.on_cpu[2] && plan.on_cpu[4]);
         assert_eq!(cpu_count(&plan), 2);
     }
 
     #[test]
-    fn unmeasured_classes_are_probed_once_in_large_enough_batches() {
+    fn the_cpu_is_timed_on_an_unmeasured_class_in_large_enough_batches() {
+        // It is timed on one MSM, and the GPU computes that one too.
+        let timed_on = |i, n| Share {
+            probe: Some(i),
+            ..Share::none(n)
+        };
         let fresh = vec![Estimate::default(); PROBE_MIN_BATCH];
-        assert_eq!(cpu_count(&plan_with(&fresh)), 1);
+        assert_eq!(
+            plan_with(&fresh),
+            timed_on(PROBE_MIN_BATCH - 1, PROBE_MIN_BATCH)
+        );
         let small = vec![Estimate::default(); PROBE_MIN_BATCH - 1];
-        assert_eq!(cpu_count(&plan_with(&small)), 0);
-        // GPU measured, CPU not: still one probe.
+        assert_eq!(plan_with(&small), Share::none(PROBE_MIN_BATCH - 1));
+        // GPU measured, CPU not: still.
         let gpu_only = vec![est(None, Some(1.0)); 8];
-        assert_eq!(cpu_count(&plan_with(&gpu_only)), 1);
-        // No probe while the CPU already has work.
+        assert_eq!(plan_with(&gpu_only), timed_on(7, 8));
+        // Not a class it has a time for.
+        let mut slow = vec![est(Some(50.0), Some(1.0)); 8];
+        assert_eq!(plan_with(&slow), Share::none(8));
+        slow[3] = est(None, Some(1.0));
+        assert_eq!(plan_with(&slow), timed_on(3, 8));
+        // Nor while it has MSMs to compute.
         let mut mixed = vec![est(Some(1.0), Some(1.0)); 8];
         mixed[7] = est(None, Some(1.0));
         let plan = plan_with(&mixed);
-        assert!(!plan[7]);
+        assert!(cpu_count(&plan) > 0 && !plan.on_cpu[7]);
+        assert_eq!(plan.probe, None);
+    }
+
+    #[test]
+    fn a_large_msm_is_timed_on_a_sample_of_its_terms() {
+        let pause = Duration::from_millis(5);
+        for n in [1, 10, SAMPLE, SAMPLE + 1, 100 * SAMPLE] {
+            let scalars: Vec<usize> = (0..n).collect();
+            // The bases of a circuit can be more than an MSM's terms.
+            let bases: Vec<usize> = (0..n + 3).collect();
+            let mut taken = Vec::new();
+            let time = time_on_sample(&scalars, &bases, |scalars, bases| {
+                assert_eq!(scalars, bases, "each scalar with its own base");
+                taken = scalars.to_vec();
+                std::thread::sleep(pause);
+            });
+            assert!(taken.len() <= SAMPLE, "{} terms of {n}", taken.len());
+            assert!(3 * taken.len() >= n.min(SAMPLE), "{} of {n}", taken.len());
+            // From all of the MSM, and for all of it.
+            let step = n.div_ceil(taken.len());
+            assert!(taken[0] == 0 && n - taken[taken.len() - 1] <= step);
+            assert!(time >= pause.mul_f64(n as f64 / taken.len() as f64));
+        }
+        // No term, no division by nothing.
+        time_on_sample::<u8, u8, _>(&[], &[], |scalars, _| assert!(scalars.is_empty()));
+    }
+
+    #[test]
+    fn a_sample_is_as_sparse_as_the_msm() {
+        let n = 1 << 20;
+        for period in [2, 64, 1024] {
+            let scalars: Vec<bool> = (0..n).map(|i| i % period == 0).collect();
+            time_on_sample(&scalars, &scalars, |sample, _| {
+                let set = sample.iter().filter(|s| **s).count() * period;
+                let len = sample.len();
+                assert!(
+                    set.abs_diff(len) * 8 <= len,
+                    "one in {period}: {set} of {len}"
+                );
+            });
+        }
     }
 
     #[test]
@@ -304,8 +395,8 @@ mod tests {
 
     #[test]
     fn single_msms_stay_on_the_gpu() {
-        assert_eq!(plan_with(&[est(Some(0.1), Some(1.0))]), vec![false]);
-        assert!(plan_with(&[]).is_empty());
+        assert_eq!(plan_with(&[est(Some(0.1), Some(1.0))]), Share::none(1));
+        assert_eq!(plan_with(&[]), Share::none(0));
     }
 
     #[test]
@@ -456,7 +547,7 @@ mod tests {
             est(Some(1.0), Some(2.0)),
             est(Some(2.0), None),
         ];
-        assert_eq!(plan_with(&estimates), vec![true, true, false]);
+        assert_eq!(plan_with(&estimates).on_cpu, [true, true, false]);
     }
 
     #[test]
@@ -466,7 +557,7 @@ mod tests {
             est(Some(1.0), Some(1.0)),
             est(Some(1.0), Some(2.0)),
         ];
-        assert_eq!(plan_with(&estimates), vec![false, false, true]);
+        assert_eq!(plan_with(&estimates).on_cpu, [false, false, true]);
     }
 
     #[test]

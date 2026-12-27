@@ -81,10 +81,13 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
 
     // Upstream's commitment of a polynomial, on the CPU: for the polynomials
     // below the crossover and the CPU's planned share.
-    let cpu_commit = |i: usize| -> E::G1 {
-        let values = &polynomials[i].values;
+    let cpu_msm = |values: &[E::Fr], bases: &[E::G1Affine]| -> E::G1 {
         // cpu: routed
-        commit_msm::<E::G1Affine>(values, &host_bases[..values.len()])
+        commit_msm::<E::G1Affine>(values, bases)
+    };
+    let cpu_commit = |i: usize| {
+        let values = &polynomials[i].values;
+        cpu_msm(values, &host_bases[..values.len()])
     };
     // The GPU's commitment of a polynomial.
     let gpu_commit = |i: usize| -> Result<E::G1, GpuFailure> {
@@ -101,29 +104,37 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
         .iter()
         .map(|&i| split::MsmClass::of(try_as_fq_slice(&polynomials[i].values).expect("E is Bls12")))
         .collect();
-    let shared = if device_type() == DeviceType::Auto && split::cpu_share_allowed() {
+    let share = if device_type() == DeviceType::Auto && split::cpu_share_allowed() {
         split::plan(&classes)
     } else {
-        vec![false; classes.len()]
+        split::Share::none(classes.len())
     };
     let mut on_cpu = vec![true; polynomials.len()];
-    for (&i, &cpu) in gpu_indices.iter().zip(&shared) {
+    for (&i, &cpu) in gpu_indices.iter().zip(&share.on_cpu) {
         on_cpu[i] = cpu;
     }
 
     let mut points: Vec<Option<E::G1>> = vec![None; polynomials.len()];
     // The scope joins the CPU's thread before it returns, also when the GPU's
     // part failed.
-    let (cpu_done, gpu_time, gpu_result) = std::thread::scope(|scope| {
-        let cpu_worker = on_cpu.contains(&true).then(|| {
+    let ((computed, probed), gpu_time, gpu_result) = std::thread::scope(|scope| {
+        let cpu_worker = (share.probe.is_some() || on_cpu.contains(&true)).then(|| {
             scope.spawn(|| {
-                (0..polynomials.len())
+                let computed: Vec<_> = (0..polynomials.len())
                     .filter(|&i| on_cpu[i])
                     .map(|i| {
                         let start = Instant::now();
                         (i, cpu_commit(i), start.elapsed())
                     })
-                    .collect::<Vec<_>>()
+                    .collect();
+                let probed = share.probe.map(|k| {
+                    let values = &polynomials[gpu_indices[k]].values;
+                    (
+                        classes[k],
+                        split::time_on_sample(values, host_bases, cpu_msm),
+                    )
+                });
+                (computed, probed)
             })
         });
         let start = Instant::now();
@@ -133,20 +144,20 @@ pub(crate) fn commit_many<E: KZGEngine, B: PolynomialRepresentation>(
         let gpu_time = start.elapsed();
         let cpu_done = match cpu_worker {
             Some(worker) => worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            None => Vec::new(),
+            None => (Vec::new(), None),
         };
         (cpu_done, gpu_time, gpu_result)
     });
     gpu_result?;
     // Only the planned share's CPU times feed the estimates.
-    let mut cpu_times = Vec::new();
-    for (i, point, time) in cpu_done {
+    let mut cpu_times: Vec<_> = probed.into_iter().collect();
+    for (i, point, time) in computed {
         points[i] = Some(point);
         if let Some(k) = gpu_indices.iter().position(|&g| g == i) {
             cpu_times.push((classes[k], time));
         }
     }
-    split::record_batch(&classes, &shared, &cpu_times, gpu_time);
+    split::record_batch(&classes, &share.on_cpu, &cpu_times, gpu_time);
     Ok(Some(
         points.into_iter().map(|p| p.expect("every polynomial was committed")).collect(),
     ))
