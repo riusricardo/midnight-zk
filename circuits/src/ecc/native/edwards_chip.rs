@@ -576,8 +576,7 @@ impl<C: EdwardsCurve> EccChip<C> {
         let s_val = xs_val.zip(ys_val).map(|(xs, ys)| C::from_xy(xs, ys).unwrap());
         let r_val = s_val.map(|s| s + s);
 
-        let xr_val = r_val.map(|r: C| r.coordinates().unwrap().0);
-        let yr_val = r_val.map(|r: C| r.coordinates().unwrap().1);
+        let (xr_val, yr_val) = r_val.map(|r: C| r.coordinates().unwrap()).unzip();
 
         let xr = region.assign_native(|| "xr", config.advice_cols[0], offset + 1, || xr_val)?;
         let yr = region.assign_native(|| "yr", config.advice_cols[1], offset + 1, || yr_val)?;
@@ -589,8 +588,9 @@ impl<C: EdwardsCurve> EccChip<C> {
             || xs_val * xs_val,
         )?;
 
-        let (xp, yp) = p_val.map(|c| c.coordinates().unwrap()).unzip();
-        let (xq, yq) = q_val.map(|c| c.coordinates().unwrap()).unzip();
+        // The cells hold the coordinates: no inversion to get them again.
+        let (xp, yp) = (p.x.value().copied(), p.y.value().copied());
+        let (xq, yq) = (q.x.value().copied(), q.y.value().copied());
         let prod_val = xp * yp * xq * yq;
         region.assign_advice(|| "xp_yp_xq_yq", config.advice_cols[8], offset, || prod_val)?;
 

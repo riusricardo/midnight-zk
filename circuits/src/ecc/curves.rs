@@ -129,7 +129,8 @@ impl CircuitCurve for JubjubExtended {
     const NUM_BITS_SUBGROUP: u32 = 252;
 
     fn coordinates(&self) -> Option<(Self::Base, Self::Base)> {
-        Some((self.to_affine().get_u(), self.to_affine().get_v()))
+        let affine = self.to_affine();
+        Some((affine.get_u(), affine.get_v()))
     }
 
     fn from_xy(x: Self::Base, y: Self::Base) -> Option<Self> {
@@ -485,5 +486,32 @@ mod tests {
         check::<G1Projective>(false);
         #[cfg(feature = "dev-curves")]
         check::<bn256::G1>(false);
+    }
+
+    /// The coordinates of any point of the curve, of small order too, give that
+    /// point, which is what decoding `y` and the sign of `x` gives. Coordinates
+    /// that are not on the curve give none.
+    #[test]
+    fn jubjub_from_xy_agrees_with_the_decoding() {
+        let decode = |x: BlsScalar, y: BlsScalar| {
+            let mut bytes = y.to_bytes_le();
+            bytes[31] |= x.to_bytes_le()[0] << 7;
+            JubjubAffine::from_bytes(bytes).into_option().map(JubjubExtended::from)
+        };
+        let minus_one = -<JubjubExtended as Group>::Scalar::ONE;
+        let mut points = vec![JubjubExtended::identity()];
+        for _ in 0..32 {
+            let p = JubjubExtended::random(rand::rngs::OsRng);
+            // The subgroup's order times `p`: its part of small order.
+            points.extend([p, p * minus_one + p]);
+        }
+        assert!(points.iter().any(|p| bool::from(p.is_small_order() & !p.is_identity())));
+        for p in points {
+            let (x, y) = p.coordinates().unwrap();
+            assert_eq!(JubjubExtended::from_xy(x, y), Some(p));
+            assert_eq!(decode(x, y), Some(p));
+            let x = x + BlsScalar::ONE;
+            assert_eq!(JubjubExtended::from_xy(x, y), None);
+        }
     }
 }
