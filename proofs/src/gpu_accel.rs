@@ -34,20 +34,18 @@ pub use backend::{
     is_g1_affine,
     min_gpu_size,
     min_ntt_gpu_size,
-    msm::MsmHandle,
     projective_to_curve,
     run_calibration,
     try_as_fq_slice,
     try_as_fq_slice_mut,
     try_as_g1_affine_slice,
+    // The place on the device of a commitment key's bases
+    BasesSlot,
     CalibrationReport,
     ErrorKind,
     GpuError,
     GpuFailure,
-    // MSM context, its async handle, and SRS bases on the device
     GpuMsmContext,
-    PrecomputedBases,
-
     Provenance,
 };
 /// The backend line this fork is built on: the typed surface of

@@ -206,10 +206,9 @@ impl Builder {
 /// The first proof that needs the key's columns on the device uploads their
 /// coefficients, and the device extends them unless the quotient runs coset by
 /// coset; every later proof with the key reads them there, while the cache
-/// holds them. The cache keeps them within its budget
-/// (`MIDNIGHT_GPU_KEY_CACHE_MB`) and the device's memory, and gives the least
-/// recently used set back when another key or an operation needs the room; a
-/// key whose columns are not cached is read from the host by each proof.
+/// holds them. The cache gives back what was used least recently when an
+/// operation, another key or a commitment key's bases need the room; a key
+/// whose columns are not cached is read from the host by each proof.
 /// Dropping the key removes its set. A clone of the key starts without either.
 #[derive(Default)]
 pub(crate) struct KeyColumns {

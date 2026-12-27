@@ -5,13 +5,10 @@ use std::{fmt::Debug, io};
 use ff::{Field, PrimeField};
 use group::{prime::PrimeCurveAffine, Curve, Group};
 use midnight_curves::pairing::{Engine, MultiMillerLoop};
-#[cfg(feature = "gpu")]
-use once_cell::sync::OnceCell;
 use rand_core::RngCore;
 
-// GPU types via bridge module (single import point)
 #[cfg(feature = "gpu")]
-use crate::gpu_accel::{should_use_gpu, GpuFailure, PrecomputedBases};
+use super::gpu_bases::GpuBases;
 use crate::{
     poly::commitment::Params,
     utils::{
@@ -37,18 +34,9 @@ pub(crate) fn is_gpu_engine<E: Engine>() -> bool {
 
 /// These are the public parameters for the polynomial commitment scheme.
 ///
-/// # GPU Acceleration
-///
-/// When compiled with the `gpu` feature, SRS bases are cached in GPU memory:
-/// - `g_gpu`: Coefficient form bases for `commit()`
-/// - `g_lagrange_gpu`: Lagrange form bases for `commit_lagrange()`
-///
-/// Bases are uploaded lazily on first use via `try_get_or_upload_gpu_bases()`.
-/// This one-time upload removes the per-MSM conversion and host-to-device
-/// transfer.
-///
-/// The caches use `Arc<OnceCell<...>>` for thread-safe lazy initialization
-/// that survives `Clone` operations.
+/// With the `gpu` feature, the points that commitments on the GPU have used
+/// are also kept in the form it takes, on the host and, while there is room,
+/// on the device (`GpuBases`). Clones share them, and `downsize` drops them.
 #[derive(Clone)]
 #[cfg_attr(not(feature = "gpu"), derive(Debug))]
 pub struct ParamsKZG<E: Engine> {
@@ -57,20 +45,16 @@ pub struct ParamsKZG<E: Engine> {
     pub(crate) g2: E::G2,
     pub(crate) s_g2: E::G2,
 
-    /// Cached GPU bases for coefficient form commitments.
-    /// Initialized lazily via `try_get_or_upload_gpu_bases()`.
-    /// Uses Arc to survive Clone while sharing the same GPU memory.
+    /// `g` for the GPU.
     #[cfg(feature = "gpu")]
-    pub(crate) g_gpu: Arc<OnceCell<PrecomputedBases>>,
-
-    /// Cached GPU bases for Lagrange form commitments.
-    /// Initialized lazily via `try_get_or_upload_gpu_lagrange_bases()`.
+    pub(crate) g_gpu: Arc<GpuBases<E>>,
+    /// `g_lagrange` for the GPU.
     #[cfg(feature = "gpu")]
-    pub(crate) g_lagrange_gpu: Arc<OnceCell<PrecomputedBases>>,
+    pub(crate) g_lagrange_gpu: Arc<GpuBases<E>>,
 }
 
-// GPU builds: the device base caches have no `Debug`, so print the host fields
-// (the SRS vectors by length). Other builds keep upstream's derived `Debug`.
+// GPU builds print the host fields alone, the SRS vectors by length. Other
+// builds keep upstream's derived `Debug`.
 #[cfg(feature = "gpu")]
 impl<E: Engine> Debug for ParamsKZG<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -107,16 +91,11 @@ impl<E: Engine + Debug> ParamsKZG<E> {
         self.g.truncate(n);
         self.g_lagrange = g_to_lagrange(&self.g, new_k);
 
-        // Correctness fix C2: the GPU base caches were uploaded for the OLD (larger)
-        // domain and are shared across `Clone` via `Arc<OnceCell>`. Reset them so the
-        // next commit re-uploads bases for the downsized domain. Without this,
-        // a params that is cloned/reused and then downsized silently commits
-        // against stale bases, producing wrong (but well-formed)
-        // Lagrange/coefficient commitments.
+        // What the GPU has is the old points', and clones share it.
         #[cfg(feature = "gpu")]
         {
-            self.g_gpu = Arc::new(OnceCell::new());
-            self.g_lagrange_gpu = Arc::new(OnceCell::new());
+            self.g_gpu = Default::default();
+            self.g_lagrange_gpu = Default::default();
         }
     }
 
@@ -167,9 +146,9 @@ impl<E: Engine + Debug> ParamsKZG<E> {
             g2,
             s_g2,
             #[cfg(feature = "gpu")]
-            g_gpu: Arc::new(OnceCell::new()),
+            g_gpu: Default::default(),
             #[cfg(feature = "gpu")]
-            g_lagrange_gpu: Arc::new(OnceCell::new()),
+            g_lagrange_gpu: Default::default(),
         }
     }
 
@@ -191,85 +170,24 @@ impl<E: Engine + Debug> ParamsKZG<E> {
             g2,
             s_g2,
             #[cfg(feature = "gpu")]
-            g_gpu: Arc::new(OnceCell::new()),
+            g_gpu: Default::default(),
             #[cfg(feature = "gpu")]
-            g_lagrange_gpu: Arc::new(OnceCell::new()),
+            g_lagrange_gpu: Default::default(),
         }
-    }
-
-    /// The coefficient-form bases on the GPU, uploaded on first use and kept:
-    /// in Montgomery form (midnight-curves' representation), so an MSM needs no
-    /// per-call conversion. An error when the GPU cannot be used or the upload
-    /// fails; a later call tries again. Only for midnight BLS12-381 (see
-    /// `is_gpu_engine`): another engine has no GPU bases, and asking for them
-    /// is a bug of the caller.
-    #[cfg(feature = "gpu")]
-    pub fn try_get_or_upload_gpu_bases(&self) -> Result<&PrecomputedBases, GpuFailure> {
-        assert!(is_gpu_engine::<E>(), "GPU bases of another engine");
-        self.g_gpu.get_or_try_init(|| {
-            // Route through the backend crate's upload API: it sets the device,
-            // does the zero-copy Montgomery-preserving conversion, and applies
-            // MIDNIGHT_MSM_PRECOMPUTE (the hand-rolled upload this replaces
-            // silently ignored the precompute factor). Note: with factor > 1
-            // the cached bases only serve full-size (msm_size == n) MSMs;
-            // `commit` zero-pads smaller MSMs to n.
-            let ctx = crate::poly::kzg::msm::try_get_msm_context()?;
-
-            // Convert G1Projective to G1Affine
-            let mut bases_affine = vec![E::G1Affine::identity(); self.g.len()];
-            E::G1::batch_normalize(&self.g, &mut bases_affine);
-
-            // View as midnight-curves points (Montgomery form preserved; the
-            // upload keeps it — are_bases_montgomery_form=true at MSM time).
-            // E is Bls12 (checked above), so this TypeId-checked view through
-            // the backend line's dispatch is the identity.
-            let bases_midnight: &[midnight_curves::G1Affine] =
-                crate::gpu_accel::try_as_g1_affine_slice::<E::G1Affine>(&bases_affine)
-                    .expect("E is Bls12");
-
-            Ok(ctx.upload_g1_bases(bases_midnight)?)
-        })
-    }
-
-    /// The Lagrange-form bases on the GPU, as
-    /// [`Self::try_get_or_upload_gpu_bases`].
-    #[cfg(feature = "gpu")]
-    pub fn try_get_or_upload_gpu_lagrange_bases(&self) -> Result<&PrecomputedBases, GpuFailure> {
-        assert!(is_gpu_engine::<E>(), "GPU bases of another engine");
-        self.g_lagrange_gpu.get_or_try_init(|| {
-            // Same route as try_get_or_upload_gpu_bases: backend upload API
-            // (device setup + zero-copy Montgomery view + MIDNIGHT_MSM_PRECOMPUTE).
-            // Lagrange commits are always full-domain (msm_size == n), so
-            // precomputed bases always match their MSMs here.
-            let ctx = crate::poly::kzg::msm::try_get_msm_context()?;
-
-            // Convert G1Projective to G1Affine
-            let mut bases_affine = vec![E::G1Affine::identity(); self.g_lagrange.len()];
-            E::G1::batch_normalize(&self.g_lagrange, &mut bases_affine);
-
-            // View as midnight-curves points (Montgomery form preserved). E is
-            // Bls12 (checked above), so this TypeId-checked view is the identity.
-            let bases_midnight: &[midnight_curves::G1Affine] =
-                crate::gpu_accel::try_as_g1_affine_slice::<E::G1Affine>(&bases_affine)
-                    .expect("E is Bls12");
-
-            Ok(ctx.upload_g1_bases(bases_midnight)?)
-        })
     }
 
     /// Commits several Lagrange polynomials as one batch.
     ///
-    /// The GPU computes its MSMs one after another (each launch completes its
-    /// MSM); in Auto mode, while the process creates at most one proof, the CPU
-    /// computes at the same time the share of the batch `split` plans for it. A
-    /// batch too small for the GPU is committed one polynomial at a time, as
-    /// `commit_lagrange` commits it.
+    /// The GPU computes its MSMs one after another; in Auto mode, while the
+    /// process creates at most one proof, the CPU computes at the same time the
+    /// share of the batch `split` plans for it. A batch too small for the GPU
+    /// is committed one polynomial at a time, as `commit_lagrange` commits it.
     ///
-    /// A GPU failure (the base upload, a launch or a wait) fails the proof, as
-    /// in `commit_lagrange` ([`crate::gpu_accel::fail`]): the CPU computes the
-    /// MSMs the routing or the plan gave it before the batch started, never
-    /// one the GPU failed. Engines other than `midnight_curves::Bls12` have no
-    /// GPU path and take the CPU MSM.
+    /// A GPU failure fails the proof, as in `commit_lagrange`
+    /// ([`crate::gpu_accel::fail`]): the CPU computes the MSMs the routing or
+    /// the plan gave it before the batch started, never one the GPU failed.
+    /// Engines other than `midnight_curves::Bls12` have no GPU path and take
+    /// the CPU MSM.
     #[cfg(feature = "gpu")]
     pub fn commit_lagrange_batch(
         &self,
@@ -279,11 +197,8 @@ impl<E: Engine + Debug> ParamsKZG<E> {
         E::G1Affine: crate::utils::arithmetic::CurveAffine<ScalarExt = E::Fr, CurveExt = E::G1>,
     {
         use crate::{
-            gpu_accel::fail,
-            poly::kzg::{
-                msm::{msm_cpu, msm_with_cached_bases_async, try_msm_with_cached_bases},
-                split,
-            },
+            gpu_accel::{fail, should_use_gpu, try_as_fq_slice},
+            poly::kzg::{msm::msm_cpu, split},
         };
 
         // The CPU MSM of `commit_lagrange`: for an engine without a GPU path,
@@ -292,11 +207,10 @@ impl<E: Engine + Debug> ParamsKZG<E> {
             // cpu: routed
             msm_cpu::<E::G1Affine>(scalars, &self.g_lagrange[0..scalars.len()])
         };
-        // The GPU result is a midnight `G1Projective`; E is Bls12 on every GPU
-        // path below, so E::G1 is that same type and the backend line's
-        // TypeId-asserting conversion is the identity.
-        let to_e_g1 = |p: midnight_curves::G1Projective| -> E::G1 {
-            crate::gpu_accel::projective_to_curve::<E::G1Affine>(p)
+        // On the GPU, or the proof fails.
+        let gpu_commit = |scalars: &[E::Fr]| -> E::G1 {
+            let committed = self.g_lagrange_gpu.commit(&self.g_lagrange, scalars);
+            committed.unwrap_or_else(|e| fail(e))
         };
 
         if polys.is_empty() {
@@ -312,38 +226,29 @@ impl<E: Engine + Debug> ParamsKZG<E> {
         // A batch of several MSMs that route to the GPU (by the size of each).
         let individual_size = polys[0].len();
         let batch_count = polys.len();
-        let use_async = batch_count > 1 && should_use_gpu(individual_size);
+        let on_gpu = batch_count > 1 && should_use_gpu(individual_size);
 
         #[cfg(feature = "trace-kzg")]
         if batch_count > 1 {
             eprintln!(
-                "[KZG::batch] {} polys × {} points = {} total work, use_async={}",
+                "[KZG::batch] {} polys × {} points = {} total work, on_gpu={}",
                 batch_count,
                 individual_size,
                 batch_count * individual_size,
-                use_async
+                on_gpu
             );
         }
 
-        if use_async {
+        let scalars: Vec<&[E::Fr]> = polys.iter().map(|poly| &***poly).collect();
+        if on_gpu {
             #[cfg(feature = "trace-kzg")]
             eprintln!(
                 "[KZG::batch] Using the batch path for {} Lagrange commits",
                 polys.len()
             );
 
-            // Convert all polynomials to scalar vectors
-            let scalars: Vec<Vec<E::Fr>> = polys
-                .iter()
-                .map(|poly| {
-                    let mut s = Vec::with_capacity(poly.len());
-                    s.extend(poly.iter());
-                    s
-                })
-                .collect();
-
-            let device_bases =
-                self.try_get_or_upload_gpu_lagrange_bases().unwrap_or_else(|e| fail(e));
+            // Before the batch is timed: the split learns from what MSMs take.
+            self.g_lagrange_gpu.keep(&self.g_lagrange).unwrap_or_else(|e| fail(e));
 
             // In Auto mode, while the process creates at most one proof, the
             // CPU takes the share of the batch the split plans for it (see
@@ -352,9 +257,7 @@ impl<E: Engine + Debug> ParamsKZG<E> {
             // on which device computes them.
             let classes: Vec<split::MsmClass> = scalars
                 .iter()
-                .map(|s| {
-                    split::MsmClass::of(crate::gpu_accel::try_as_fq_slice(s).expect("E is Bls12"))
-                })
+                .map(|s| split::MsmClass::of(try_as_fq_slice(s).expect("E is Bls12")))
                 .collect();
             let on_cpu = if midnight_bls12_381_cuda::config::device_type()
                 == midnight_bls12_381_cuda::config::DeviceType::Auto
@@ -382,27 +285,16 @@ impl<E: Engine + Debug> ParamsKZG<E> {
                             .filter(|(_, c)| **c)
                             .map(|(i, _)| {
                                 let start = std::time::Instant::now();
-                                let r = cpu_commit(&scalars[i]);
+                                let r = cpu_commit(scalars[i]);
                                 (i, r, start.elapsed())
                             })
                             .collect::<Vec<_>>()
                     })
                 });
-                // The GPU's MSMs, one after another: each launch completes its
-                // MSM, and its handle only defers the copy of the result. A
-                // launch or a wait that fails fails the proof.
                 let start = std::time::Instant::now();
-                let launches: Vec<_> = (0..scalars.len())
-                    .filter(|&i| !on_cpu[i])
-                    .map(|i| {
-                        let launch =
-                            msm_with_cached_bases_async::<E::G1Affine>(&scalars[i], device_bases);
-                        (i, launch.unwrap_or_else(|e| fail(e)))
-                    })
-                    .collect();
                 let mut results: Vec<Option<E::G1>> = vec![None; scalars.len()];
-                for (i, handle) in launches {
-                    results[i] = Some(to_e_g1(handle.wait().unwrap_or_else(|e| fail(e))));
+                for i in (0..scalars.len()).filter(|&i| !on_cpu[i]) {
+                    results[i] = Some(gpu_commit(scalars[i]));
                 }
                 let gpu_time = start.elapsed();
                 let cpu_done = match cpu_share {
@@ -425,16 +317,12 @@ impl<E: Engine + Debug> ParamsKZG<E> {
                 .collect();
         }
 
-        // Sync path (not beneficial): per polynomial, exactly `commit_lagrange`.
-        // Use polynomial directly via Deref - no allocation needed
-        polys
-            .iter()
-            .map(|poly| {
-                let scalars: &[E::Fr] = &***poly;
+        // One polynomial at a time, as `commit_lagrange` commits each.
+        scalars
+            .into_iter()
+            .map(|scalars| {
                 if should_use_gpu(scalars.len()) {
-                    self.try_get_or_upload_gpu_lagrange_bases()
-                        .and_then(|db| try_msm_with_cached_bases::<E::G1Affine>(scalars, db))
-                        .unwrap_or_else(|e| fail(e))
+                    gpu_commit(scalars)
                 } else {
                     cpu_commit(scalars)
                 }
@@ -549,9 +437,9 @@ impl<E: Engine + Debug> ParamsKZG<E> {
             g2,
             s_g2,
             #[cfg(feature = "gpu")]
-            g_gpu: Arc::new(OnceCell::new()),
+            g_gpu: Default::default(),
             #[cfg(feature = "gpu")]
-            g_lagrange_gpu: Arc::new(OnceCell::new()),
+            g_lagrange_gpu: Default::default(),
         })
     }
 }
