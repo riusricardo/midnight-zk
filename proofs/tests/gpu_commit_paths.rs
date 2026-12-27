@@ -4,13 +4,13 @@
 //! the domain's size and below it. Each is compared with BLST
 //! (`common::blst_commit_*`), and its route is checked: in forced GPU mode
 //! every MSM runs on the GPU. In Auto mode a batch gives the CPU a share
-//! planned from costs the process measures, and a class of MSMs the CPU has
-//! not run yet is probed with one MSM of a batch of at least four, so the first
-//! batch a process commits puts exactly one MSM on the CPU. Hence a binary of
-//! its own, with that test (the batches) and one that commits no batch.
-//! Below the MSM crossover Auto mode commits on the CPU (a batch too) and
-//! forced GPU mode on the GPU. Parameters downsized after a GPU commitment
-//! commit with the smaller domain's bases.
+//! planned from costs the process measures. The first batch of a class is
+//! all the GPU's, while the CPU is timed on a sample of it; of the next the CPU
+//! has a share if it is quick at them, as at columns of zeros but for a few
+//! values. Hence a binary of its own, with that test (the batches) and one that
+//! commits no batch. Below the MSM crossover Auto mode commits on the CPU (a
+//! batch too) and forced GPU mode on the GPU. Parameters downsized after a GPU
+//! commitment commit with the smaller domain's bases.
 //!
 //!   ICICLE_BACKEND_INSTALL_DIR=<install> \
 //!     cargo test --release --features gpu --test gpu_commit_paths
@@ -85,18 +85,38 @@ fn commitments_equal_blst_on_every_path() {
         want,
         "a batch of {BATCH}"
     );
-    let on_gpu = gpu_msms() - before;
-    if device_type() == DeviceType::Auto {
+    assert_eq!(
+        gpu_msms() - before,
+        BATCH as u64,
+        "every MSM of the first batch on the GPU"
+    );
+
+    // Zeros but for a value: the CPU is quick at them, and there are enough of
+    // them for it to help however fast the GPU is.
+    const SPARSE: usize = 40;
+    let sparse: Vec<Polynomial<Fq, LagrangeCoeff>> = (0..SPARSE)
+        .map(|i| {
+            let mut values = vec![Fq::ZERO; 1 << k];
+            values[7 * i + 1] = Fq::from(i as u64 + 2);
+            domain.lagrange_from_vec(values)
+        })
+        .collect();
+    let sparse_want: Vec<G1Projective> =
+        sparse.iter().map(|p| blst_commit_lagrange(&params, p)).collect();
+    let sparse_refs: Vec<_> = sparse.iter().collect();
+    for timed in [false, true] {
+        let before = gpu_msms();
         assert_eq!(
-            on_gpu,
-            BATCH as u64 - 1,
-            "Auto: the first batch probes the CPU with one MSM"
+            params.commit_lagrange_batch(&sparse_refs),
+            sparse_want,
+            "sparse, timed: {timed}"
         );
-    } else {
-        assert_eq!(
-            on_gpu, BATCH as u64,
-            "forced GPU: every MSM of the batch on the GPU"
-        );
+        let on_gpu = gpu_msms() - before;
+        if timed && device_type() == DeviceType::Auto {
+            assert!(on_gpu < SPARSE as u64, "Auto: the CPU has no share");
+        } else {
+            assert_eq!(on_gpu, SPARSE as u64, "sparse, timed: {timed}");
+        }
     }
 
     // Coefficient form: 2^k coefficients, and 2^(k-1) (an MSM over a prefix of the

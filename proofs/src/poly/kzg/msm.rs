@@ -235,6 +235,10 @@ pub fn msm_specific<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) ->
     result
 }
 
+/// The most points of an MSM that BLST computes: we empirically checked that
+/// for MSMs larger than 2**18, the blstrs implementation regresses.
+pub(crate) const BLST_MAX_POINTS: usize = 2 << 18;
+
 /// The CPU multi-scalar multiplication of [`msm_specific`], which never uses
 /// the GPU: zero scalars dropped, then BLST's multi-exponentiation for
 /// midnight's G1, `msm_best` otherwise and above 2^19 points. For the MSMs
@@ -256,9 +260,9 @@ pub(crate) fn msm_cpu<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) 
 /// The CPU tail of [`msm_specific`], on scalars that are all non-zero.
 #[allow(unsafe_code)]
 fn msm_cpu_nonzero<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) -> C::Curve {
-    // We empirically checked that for MSMs larger than 2**18, the blstrs
-    // implementation regresses.
-    if coeffs.len() <= (2 << 18) && TypeId::of::<C>() == TypeId::of::<midnight_curves::G1Affine>() {
+    if coeffs.len() <= BLST_MAX_POINTS
+        && TypeId::of::<C>() == TypeId::of::<midnight_curves::G1Affine>()
+    {
         #[cfg(feature = "trace-msm")]
         eprintln!(
             "   [MSM] Using BLST multi_exp (size: {} points)",

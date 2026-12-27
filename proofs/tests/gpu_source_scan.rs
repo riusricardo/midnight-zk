@@ -31,7 +31,8 @@ const CPU_CALLS: &[&str] = &[
 ///
 /// - `routed`: the routing or a batch's plan named the CPU before any GPU call
 ///   (CPU mode, Auto below the threshold, a type without a GPU path, the CPU's
-///   planned share); never reached after a GPU error;
+///   planned share or the sample it is timed on); never reached after a GPU
+///   error;
 /// - `definition`: inside the CPU implementation itself;
 /// - `no-gpu build`: compiled only without the `gpu` feature.
 const CPU_SITES: &[(&str, &str, usize)] = &[

@@ -198,15 +198,19 @@ impl<E: Engine + Debug> ParamsKZG<E> {
     {
         use crate::{
             gpu_accel::{fail, should_use_gpu, try_as_fq_slice},
-            poly::kzg::{msm::msm_cpu, split},
+            poly::kzg::{
+                msm::{msm_cpu, BLST_MAX_POINTS},
+                split,
+            },
         };
 
         // The CPU MSM of `commit_lagrange`: for an engine without a GPU path,
         // below the threshold, and for the CPU's planned share of a batch.
-        let cpu_commit = |scalars: &[E::Fr]| -> E::G1 {
+        let cpu_msm = |scalars: &[E::Fr], bases: &[E::G1]| -> E::G1 {
             // cpu: routed
-            msm_cpu::<E::G1Affine>(scalars, &self.g_lagrange[0..scalars.len()])
+            msm_cpu::<E::G1Affine>(scalars, bases)
         };
+        let cpu_commit = |scalars: &[E::Fr]| cpu_msm(scalars, &self.g_lagrange[0..scalars.len()]);
         // On the GPU, or the proof fails.
         let gpu_commit = |scalars: &[E::Fr]| -> E::G1 {
             let committed = self.g_lagrange_gpu.commit(&self.g_lagrange, scalars);
@@ -253,19 +257,21 @@ impl<E: Engine + Debug> ParamsKZG<E> {
             // In Auto mode, while the process creates at most one proof, the
             // CPU takes the share of the batch the split plans for it (see
             // `split`), in a thread of its own; otherwise, and in forced GPU
-            // mode, every MSM stays on the GPU. The commitments do not depend
-            // on which device computes them.
+            // mode, every MSM stays on the GPU. So do MSMs above BLST's range:
+            // the CPU has another algorithm for them, which no sample tells
+            // of. The commitments do not depend on which device computes them.
             let classes: Vec<split::MsmClass> = scalars
                 .iter()
                 .map(|s| split::MsmClass::of(try_as_fq_slice(s).expect("E is Bls12")))
                 .collect();
-            let on_cpu = if midnight_bls12_381_cuda::config::device_type()
+            let split::Share { on_cpu, probe } = if midnight_bls12_381_cuda::config::device_type()
                 == midnight_bls12_381_cuda::config::DeviceType::Auto
                 && split::cpu_share_allowed()
+                && individual_size <= BLST_MAX_POINTS
             {
                 split::plan(&classes)
             } else {
-                vec![false; scalars.len()]
+                split::Share::none(scalars.len())
             };
             #[cfg(feature = "trace-kzg")]
             eprintln!(
@@ -277,9 +283,9 @@ impl<E: Engine + Debug> ParamsKZG<E> {
             // CPU's thread has finished its share (a scope joins its threads
             // before it lets a panic of its body continue).
             let (results, cpu_times, gpu_time) = std::thread::scope(|scope| {
-                let cpu_share = on_cpu.contains(&true).then(|| {
+                let cpu_share = (probe.is_some() || on_cpu.contains(&true)).then(|| {
                     scope.spawn(|| {
-                        on_cpu
+                        let computed: Vec<_> = on_cpu
                             .iter()
                             .enumerate()
                             .filter(|(_, c)| **c)
@@ -288,7 +294,12 @@ impl<E: Engine + Debug> ParamsKZG<E> {
                                 let r = cpu_commit(scalars[i]);
                                 (i, r, start.elapsed())
                             })
-                            .collect::<Vec<_>>()
+                            .collect();
+                        let probed = probe.map(|i| {
+                            let time = split::time_on_sample(scalars[i], &self.g_lagrange, cpu_msm);
+                            (classes[i], time)
+                        });
+                        (computed, probed)
                     })
                 });
                 let start = std::time::Instant::now();
@@ -297,14 +308,14 @@ impl<E: Engine + Debug> ParamsKZG<E> {
                     results[i] = Some(gpu_commit(scalars[i]));
                 }
                 let gpu_time = start.elapsed();
-                let cpu_done = match cpu_share {
+                let (computed, probed) = match cpu_share {
                     Some(worker) => {
                         worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), None),
                 };
-                let mut cpu_times = Vec::with_capacity(cpu_done.len());
-                for (i, r, t) in cpu_done {
+                let mut cpu_times: Vec<_> = probed.into_iter().collect();
+                for (i, r, t) in computed {
                     results[i] = Some(r);
                     cpu_times.push((classes[i], t));
                 }
