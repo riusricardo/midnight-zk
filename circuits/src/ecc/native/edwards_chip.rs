@@ -457,8 +457,8 @@ impl<C: EdwardsCurve> EccChip<C> {
         &self,
         region: &mut Region<C::Base>,
         offset: usize,
-        p_val: Value<C>,
-        q_val: Value<C>,
+        p: &AssignedNativePoint<C>,
+        q: &AssignedNativePoint<C>,
         b_val: Value<bool>,
     ) -> Result<AssignedNativePoint<C>, Error> {
         let config = self.config();
@@ -466,6 +466,7 @@ impl<C: EdwardsCurve> EccChip<C> {
         config.q_cond_add.enable(region, offset)?;
         config.q_double.enable(region, offset)?;
 
+        let (p_val, q_val) = (p.curve_value(), q.curve_value());
         let (xs_val, ys_val) = Self::p_plus_b_q(p_val, q_val, b_val);
 
         region.assign_advice(|| "xs", config.advice_cols[5], offset, || xs_val)?;
@@ -474,8 +475,7 @@ impl<C: EdwardsCurve> EccChip<C> {
         let s_val = xs_val.zip(ys_val).map(|(xs, ys)| C::from_xy(xs, ys).unwrap());
         let r_val = s_val.map(|s| s + s);
 
-        let xr_val = r_val.map(|r: C| r.coordinates().expect("non-id").0);
-        let yr_val = r_val.map(|r: C| r.coordinates().expect("non-id").1);
+        let (xr_val, yr_val) = r_val.map(|r: C| r.coordinates().expect("non-id")).unzip();
 
         let xr = region.assign_advice(|| "xr", config.advice_cols[0], offset + 1, || xr_val)?;
         let yr = region.assign_advice(|| "yr", config.advice_cols[1], offset + 1, || yr_val)?;
@@ -487,8 +487,9 @@ impl<C: EdwardsCurve> EccChip<C> {
             || xs_val * xs_val,
         )?;
 
-        let (xp, yp) = p_val.map(|c| c.coordinates().expect("non-id")).unzip();
-        let (xq, yq) = q_val.map(|c| c.coordinates().expect("non-id")).unzip();
+        // The cells hold the coordinates: no inversion to get them again.
+        let (xp, yp) = (p.x.value().copied(), p.y.value().copied());
+        let (xq, yq) = (q.x.value().copied(), q.y.value().copied());
         let prod_val = xp * yp * xq * yq;
         region.assign_advice(|| "xp_yp_xq_yq", config.advice_cols[8], offset, || prod_val)?;
 
@@ -508,7 +509,6 @@ impl<C: EdwardsCurve> EccChip<C> {
         let scalar_be_bits = &mut scalar.0.clone();
         scalar_be_bits.reverse();
 
-        let base_val = base.curve_value();
         let id_point: AssignedNativePoint<C> =
             self.assign_fixed(layouter, C::CryptographicGroup::identity())?;
 
@@ -526,13 +526,8 @@ impl<C: EdwardsCurve> EccChip<C> {
                     bit.0.copy_advice(|| "b cond_add", &mut region, config.advice_cols[4], i)?;
 
                     if i < scalar_be_bits.len() - 1 {
-                        acc = self.assign_add_then_double(
-                            &mut region,
-                            i,
-                            acc.curve_value(),
-                            base_val,
-                            bit.value(),
-                        )?;
+                        acc =
+                            self.assign_add_then_double(&mut region, i, &acc, base, bit.value())?;
                     }
                     // In the last iteration, add but do not double.
                     else {
@@ -540,7 +535,7 @@ impl<C: EdwardsCurve> EccChip<C> {
                             &mut region,
                             i,
                             acc.curve_value(),
-                            base_val,
+                            base.curve_value(),
                             bit.value(),
                         )?;
                     }
